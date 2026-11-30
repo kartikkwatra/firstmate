@@ -823,6 +823,28 @@ print_status_presentation() {  # [<deduped-raw-rows>]
   return "$rc"
 }
 
+# PANEL REQUESTS: every pending captain panel request under
+# STATE/panel-requests/ (bin/fm-watch.sh's panel_requests_tick owns the
+# channel and its wake). Main actor only; each entry is presented until its
+# file is moved into handled/, which is the acknowledgement. The section
+# header is the single owner of the reply rule.
+print_panel_requests_section() {
+  local dir="$STATE/panel-requests" f fields
+  [ "$ACTOR" = main ] || return 0
+  compgen -G "$dir/*.json" >/dev/null || return 0
+  printf 'PANEL REQUESTS (captain, from the panel; the request itself is not in chat):\n'
+  printf '  Reply rule: refresh-topic -> rewrite the topic card, reply only "Refreshed."; answer -> apply it and reply properly; pause/resume/remind-later -> act, reply in one line.\n'
+  for f in "$dir"/*.json; do
+    [ -f "$f" ] || continue
+    if fields=$(jq -r '"kind=\(.kind // "?") subject=\(.subject // "" | tostring) text=\(.text // "" | tostring)"' "$f" 2>/dev/null); then
+      printf -- '- %s\n' "$(printf '%s' "$fields" | tr '\n\t' '  ')"
+    else
+      printf -- '- %s: unreadable request JSON\n' "${f##*/}"
+    fi
+    printf '  ack: mv %q %q/handled/\n' "$f" "$dir"
+  done
+}
+
 # shellcheck disable=SC2317,SC2329 # Invoked by trap handlers below.
 cleanup() {
   local status=$?
@@ -1013,6 +1035,7 @@ if [ ! -s "$FM_WAKE_QUEUE" ]; then
   fm_lock_release "$FM_WAKE_QUEUE_LOCK"
   DRAIN_LOCK_HELD=false
   (print_status_presentation) || true
+  print_panel_requests_section
   print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
   if [ "$RECOVERY_ACK_REQUIRED" = true ]; then
     printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --ack-through 0 --recovery-generation %s\n' "${RECOVERY_MARKER_TOKEN##*:}" >&2
@@ -1035,6 +1058,7 @@ if [ "$ACTOR" = main ]; then
     fm_lock_release "$FM_WAKE_QUEUE_LOCK"
     DRAIN_LOCK_HELD=false
     (print_status_presentation) || true
+    print_panel_requests_section
     print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
     assert_watcher_liveness
     exit "$BRANCH_OUTCOMES_RC"
@@ -1098,6 +1122,7 @@ printf 'WAKE_ACK_REQUIRED: after handling completes run bin/fm-wake-drain.sh --a
   "$ACK_THROUGH" "${RECOVERY_MARKER_TOKEN##*:}" >&2
 
 (print_status_presentation "$RAW_ROWS") || true
+print_panel_requests_section
 print_branch_outcomes_section || BRANCH_OUTCOMES_RC=1
 assert_watcher_liveness
 exit "$BRANCH_OUTCOMES_RC"

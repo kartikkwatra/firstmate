@@ -3017,6 +3017,32 @@ EOF
   fi
 }
 
+# Panel requests: a captain-facing panel drops one JSON request per file under
+# STATE/panel-requests/ (fields kind, subject, text, at) and firstmate
+# acknowledges each by moving it into STATE/panel-requests/handled/. The
+# watcher creates that directory, which is what advertises the channel, and
+# queues one check wake per pending file not already queued, so a request
+# reaches firstmate through the ordinary wake path even with no worker running.
+# bin/fm-wake-drain.sh's PANEL REQUESTS section presents the bodies and owns
+# the reply rule.
+PANEL_REQUEST_WAKE=
+
+panel_requests_tick() {
+  local dir="$STATE/panel-requests" f name queued new=0
+  PANEL_REQUEST_WAKE=
+  mkdir -p "$dir/handled" || return 1
+  compgen -G "$dir/*.json" >/dev/null || return 0
+  queued=$(fm_wake_queued_keys check) || return 1
+  for f in "$dir"/*.json; do
+    [ -f "$f" ] || continue
+    name=${f##*/}
+    case $'\n'"$queued"$'\n' in *$'\n'"panel-request:$name"$'\n'*) continue ;; esac
+    fm_wake_append check "panel-request:$name" "check: panel request $name" || return 1
+    new=$((new + 1))
+  done
+  [ "$new" -eq 0 ] || PANEL_REQUEST_WAKE="check: panel requests pending: $new new"
+}
+
 # The identity a re-surface throttle is bound to: the task's whole status-log
 # signature. Any new status event - a replacement wait, a fresh delivery, a
 # blocker - changes it and so starts its own window instead of inheriting the
@@ -4167,6 +4193,12 @@ while :; do
     exit 1
   }
   [ -z "$OPEN_DECISION_REMINDER" ] || wake "$OPEN_DECISION_REMINDER"
+
+  panel_requests_tick || {
+    echo 'watcher: panel request check failed' >&2
+    exit 1
+  }
+  [ -z "$PANEL_REQUEST_WAKE" ] || wake "$PANEL_REQUEST_WAKE"
 
   # Endpoint liveness runs before queue observation: a positively dead or
   # missing secondmate endpoint is relaunched here on a bounded cadence, which
