@@ -685,9 +685,14 @@ handlers.get("session_start")({ type: "session_start" }, ctx);
 const first = await handlers.get("before_agent_start")({ type: "before_agent_start", prompt: "hi" }, ctx);
 if (!first?.message?.content?.includes("FIRSTMATE_OP: v1 session-start: OMP DIGEST source=startup")) throw new Error(`first start did not deliver a startup digest: ${JSON.stringify(first)}`);
 if (first.message.display !== false || first.message.customType !== "firstmate-sessionstart-nudge") throw new Error("digest message lost its persistent shape");
-// A later in-process session_start is a replacement and maps to clear.
+// Re-activating the same session id (a Paseo reconnect) delivers no digest.
 handlers.get("session_start")({ type: "session_start" }, ctx);
-const second = await handlers.get("before_agent_start")({ type: "before_agent_start", prompt: "hi" }, ctx);
+const react = await handlers.get("before_agent_start")({ type: "before_agent_start", prompt: "hi" }, ctx);
+if (react !== undefined) throw new Error(`same-session re-activation re-delivered a digest: ${JSON.stringify(react)}`);
+// A start for a different session id is a replacement and maps to clear.
+const ctx2 = { sessionManager: { getSessionId: () => "s2" } };
+handlers.get("session_start")({ type: "session_start" }, ctx2);
+const second = await handlers.get("before_agent_start")({ type: "before_agent_start", prompt: "hi" }, ctx2);
 if (!second?.message?.content?.includes("source=clear")) throw new Error(`in-process replacement did not map to clear: ${JSON.stringify(second)}`);
 const allowed = await handlers.get("tool_call")({ type: "tool_call", toolName: "bash", input: { command: "ls" } }, {});
 if (allowed.block) throw new Error("an ordinary command was blocked");

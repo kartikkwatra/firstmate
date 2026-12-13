@@ -22,7 +22,10 @@
 // --continue/-c or --resume/-r); a later session_start in the same process is
 // an in-process replacement (/new, /resume, /fork) and maps to `clear`, whose
 // wrapper contract re-emits the digest only when this lock owner already
-// completed a full startup; session_compact maps to `compact`.
+// completed a full startup; session_compact maps to `compact`. A later
+// session_start for a session id that already started in this process is a
+// re-activation of the same session (Paseo reconnects do this), not a
+// replacement: it delivers nothing, since the model already holds the digest.
 // before_agent_start returning { message } was verified to reach model context
 // on omp 18.1.11 (the model quoted an injected marker back), so omp qualifies
 // for the Run tier.
@@ -508,6 +511,7 @@ export default function (pi: ExtensionAPI) {
   let sessionstartGeneration: SessionstartGeneration | null = null;
   let sessionstartExitListenerRegistered = false;
   let sessionStarts = 0;
+  const startedSessionIds = new Set<string>();
   const cleanupSessionstartOnProcessExit = (): void => {
     const generation = sessionstartGeneration;
     if (!generation) return;
@@ -538,13 +542,19 @@ export default function (pi: ExtensionAPI) {
   registerSessionstartExitListener();
 
   pi.on?.("session_start", (_event, ctx) => {
+    const sessionId = sessionIdFromContext(ctx);
+    if (sessionId && startedSessionIds.has(sessionId)) {
+      markLoaded();
+      return;
+    }
+    if (sessionId) startedSessionIds.add(sessionId);
     sessionStarts += 1;
     const source: SessionstartSource = sessionStarts === 1
       ? (launchResumeSource() ?? "startup")
       : "clear";
     markLoaded();
     registerSessionstartExitListener();
-    sessionstartGeneration = createSessionstartGeneration(source, sessionIdFromContext(ctx));
+    sessionstartGeneration = createSessionstartGeneration(source, sessionId);
   });
 
   pi.on?.("before_agent_start", async (_event, ctx) => {
