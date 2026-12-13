@@ -827,6 +827,7 @@ test_status_first_opening_is_off_by_default() {
     assert_no_grep "stall, not a finish" "$brief" "$kind scaffold carries the status-then-work line with the switch off"
   done
   # Local feature (orca one-branch-per-ship): step 1 stays on a runtime-created branch.
+  # shellcheck disable=SC2016 # The backticks are literal brief text.
   assert_grep '1. First action: when `git branch --show-current` already prints ' "$home/data/brief-opening-off-ship/brief.md" \
     "ship Setup step 1 lost its upstream wording with the switch off"
   pass "fm-brief.sh: status-then-work opening is off without config/brief-status-first"
