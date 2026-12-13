@@ -101,6 +101,17 @@ fm_backend_paseo_agent_validate_harness() {  # <harness>
   esac
 }
 
+# fm_backend_paseo_agent_worker_provider <harness>: the Paseo provider a worker
+# runs on. Workers use the captain's `omp-worker` provider (extends omp, Paseo's
+# agent-management tools off) so they start without tools they never use;
+# FM_PASEO_WORKER_PROVIDER names another provider, e.g. plain `omp`.
+fm_backend_paseo_agent_worker_provider() {  # <harness>
+  case "$1" in
+    omp) printf '%s' "${FM_PASEO_WORKER_PROVIDER:-omp-worker}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 # fm_backend_paseo_agent_model_selection <harness> <model> <effort>: the
 # `--provider` and `--thinking` values for `paseo run`, tab-separated, resolved
 # against the provider's own catalog (`paseo provider models <harness>`). A
@@ -109,7 +120,8 @@ fm_backend_paseo_agent_validate_harness() {  # <harness>
 # default leaves either choice to the provider, which then checks an effort
 # against its own default model when the agent starts.
 fm_backend_paseo_agent_model_selection() {  # <harness> <model> <effort>
-  local harness=$1 model=${2:-default} effort=${3:-default} list id matches options
+  local harness model=${2:-default} effort=${3:-default} list id matches options
+  harness=$(fm_backend_paseo_agent_worker_provider "$1")
   [ "$model" != default ] || model=
   [ "$effort" != default ] || effort=
   if [ -z "$model" ]; then

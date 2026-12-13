@@ -73,7 +73,7 @@ esac
 case "$key" in
   -v) jq -r .version "$W" ;;
   status) jq -c .status "$W" ;;
-  "provider models") jq -c --arg h "$3" '.models[$h] // []' "$W" ;;
+  "provider models") jq -c --arg h "$3" '.models[($h | sub("-worker$"; ""))] // []' "$W" ;;
   "project ls") jq -c .projects "$W" ;;
   "project create")
     upd --arg p "$3" '.seq += 1 | .projects += [{projectId: ("prj_" + (.seq | tostring)), path: $p}]'
@@ -255,14 +255,14 @@ test_model_selection_resolves_against_the_catalog() {
   local out rc
   pa_case model-selection
   out=$(pa_run 'fm_backend_paseo_agent_model_selection omp default default')
-  assert_equals "omp"$'\t' "$out" "no model leaves both choices to the provider"
+  assert_equals "omp-worker"$'\t' "$out" "no model leaves both choices to the provider"
   out=$(pa_run 'fm_backend_paseo_agent_model_selection omp default high')
-  assert_equals "omp"$'\t'"high" "$out" "an effort without a model passes to the provider unchecked"
+  assert_equals "omp-worker"$'\t'"high" "$out" "an effort without a model passes to the provider unchecked"
   [ "$(pa_calls | grep -c 'provider models')" = 0 ] || fail "no model must not read the catalog"
   out=$(pa_run 'fm_backend_paseo_agent_model_selection omp claude-opus-5-5 medium')
-  assert_equals "omp/$OPUS"$'\t'"medium" "$out" "an unprefixed model resolves to the one catalog id it ends"
+  assert_equals "omp-worker/$OPUS"$'\t'"medium" "$out" "an unprefixed model resolves to the one catalog id it ends"
   out=$(pa_run 'fm_backend_paseo_agent_model_selection omp anthropic/claude-haiku-4-5 default')
-  assert_equals "omp/anthropic/claude-haiku-4-5"$'\t' "$out" "an exact catalog id is used as is"
+  assert_equals "omp-worker/anthropic/claude-haiku-4-5"$'\t' "$out" "an exact catalog id is used as is"
   out=$(pa_run 'fm_backend_paseo_agent_model_selection omp claude-opus-5-5 minimal' 2>&1); rc=$?
   expect_code 1 "$rc" "an effort the model does not offer"
   assert_contains "$out" "it offers: auto low medium high xhigh max" "the refusal lists the model's thinking options"
@@ -538,7 +538,7 @@ test_spawn_leases_slot_opens_workspace_and_starts_agent_last() {
   assert_equals "$WT" "$(pa_get '.workspaces[0].cwd')" "the workspace is a local one on the leased worktree"
   assert_equals "fm-$id" "$(pa_get '.workspaces[0].title')" "the workspace title is the alias"
   assert_equals "$(pa_get '.projects[0].projectId')" "$(pa_get '.workspaces[0].projectId')" "the workspace is attached to the project"
-  assert_equals "omp/$OPUS" "$(pa_get ".agents[\"$agent\"].Provider")" "the agent runs the catalog model"
+  assert_equals "omp-worker/$OPUS" "$(pa_get ".agents[\"$agent\"].Provider")" "the agent runs the catalog model"
   assert_equals medium "$(pa_get ".agents[\"$agent\"].Thinking")" "the agent carries the effort"
   assert_equals full "$(pa_get ".agents[\"$agent\"].Mode")" "the agent runs full access"
   assert_equals "$WT" "$(pa_get ".agents[\"$agent\"].Cwd")" "the agent works in the leased worktree"
@@ -712,6 +712,58 @@ test_refused_agent_start_returns_lease_and_lost_start_keeps_it() {
   pass "fm-spawn.sh backend=paseo-agent: a refused agent start returns the lease, a lost one keeps it"
 }
 
+test_worker_provider_is_omp_worker_unless_overridden() {
+  local out
+  pa_case worker-provider
+  out=$(pa_run 'fm_backend_paseo_agent_model_selection omp default default')
+  assert_equals "omp-worker"$'\t' "$out" "an omp worker runs on the omp-worker provider"
+  out=$(FM_PASEO_WORKER_PROVIDER=omp pa_run 'fm_backend_paseo_agent_model_selection omp claude-opus-5-5 low')
+  assert_equals "omp/$OPUS"$'\t'"low" "$out" "FM_PASEO_WORKER_PROVIDER picks another provider and its catalog"
+  pass "paseo-agent worker provider: omp-worker by default, overridable"
+}
+
+test_hidden_list_builds_the_omp_overlay() {
+  local d out rc
+  d="$TMP_ROOT/hidden"; mkdir -p "$d/worker-hidden-skills"
+  printf '# all\ncad\nfoo # note\nbar\nmcp: codegraph\n' > "$d/worker-hidden-skills/_all.txt"
+  printf 'show: foo\nbaz\nmcp: codegraph, mobbin\n' > "$d/worker-hidden-skills/rea-structured.txt"
+  out=$(bash -c '. "$1"; fm_worker_hidden_overlay "$2" "$3" "$4" && cat "$4"' _ "$ROOT/bin/fm-worker-hidden-lib.sh" "$d" "/p/REA Structured" "$d/o.yml")
+  assert_equals $'skills:\n  ignoredSkills: ["cad", "bar", "baz"]\nmcp:\n  allowedServers: ["codegraph", "mobbin"]' "$out" "a project file adds, un-hides, and replaces the MCP list on top of _all.txt"
+  out=$(bash -c '. "$1"; fm_worker_hidden_overlay "$2" "$3" "$4" && cat "$4"' _ "$ROOT/bin/fm-worker-hidden-lib.sh" "$d" "/p/other" "$d/o2.yml")
+  assert_equals $'skills:\n  ignoredSkills: ["cad", "foo", "bar"]\nmcp:\n  allowedServers: ["codegraph"]' "$out" "a project without a file gets only _all.txt"
+  bash -c '. "$1"; fm_worker_hidden_overlay "$2" "$3" "$4"' _ "$ROOT/bin/fm-worker-hidden-lib.sh" "$d/none" "/p/other" "$d/o3.yml"; rc=$?
+  expect_code 2 "$rc" "no list directory means no trimming"
+  assert_absent "$d/o3.yml" "no overlay is written without a list directory"
+  printf 'bad name\n' > "$d/worker-hidden-skills/broken.txt"
+  out=$(bash -c '. "$1"; fm_worker_hidden_overlay "$2" "$3" "$4"' _ "$ROOT/bin/fm-worker-hidden-lib.sh" "$d" "/p/broken" "$d/o4.yml" 2>&1); rc=$?
+  expect_code 1 "$rc" "an unusable entry is refused"
+  assert_contains "$out" "broken.txt:1" "the refusal names the file and line"
+  assert_absent "$d/o4.yml" "a refused list leaves no overlay"
+  pass "worker hidden list: _all.txt plus project file, show:, mcp:, name normalization, refusal of bad entries"
+}
+
+test_spawn_hands_the_overlay_to_omp_through_the_environment() {
+  local id out agent
+  id=$(pa_uid pahide)
+  pa_task_case hide "$id"
+  out=$(pa_spawn "$id" omp --mode no-mistakes --yolo off --backend paseo-agent)
+  expect_code 0 $? "spawn without a hidden-list directory"$'\n'"$out"
+  agent=$(pa_get '.lastAgent')
+  assert_not_contains "$(pa_get ".agents[\"$agent\"].Env | join(\" \")")" "PI_CONFIG_FILES" "no list directory means no overlay in the agent environment"
+  id=$(pa_uid pahide2)
+  pa_task_case hide2 "$id"
+  mkdir -p "$CONFIG/worker-hidden-skills"
+  printf 'cad\nmcp: codegraph\n' > "$CONFIG/worker-hidden-skills/_all.txt"
+  printf 'dxf\n' > "$CONFIG/worker-hidden-skills/project.txt"
+  out=$(pa_spawn "$id" omp --mode no-mistakes --yolo off --backend paseo-agent)
+  expect_code 0 $? "spawn with a hidden-list directory"$'\n'"$out"
+  agent=$(pa_get '.lastAgent')
+  assert_contains "$(pa_get ".agents[\"$agent\"].Env | join(\" \")")" "PI_CONFIG_FILES=$STATE/$id.worker-overlay.yml" "the agent's omp reads the overlay"
+  assert_contains "$(cat "$STATE/$id.worker-overlay.yml")" 'ignoredSkills: ["cad", "dxf"]' "the overlay hides _all.txt plus the project's skills"
+  assert_contains "$(pa_get ".agents[\"$agent\"].Provider")" "omp-worker" "the worker runs on the omp-worker provider"
+  pass "fm-spawn.sh backend=paseo-agent: project hidden list becomes PI_CONFIG_FILES, worker provider omp-worker"
+}
+
 fm_test_run \
   test_status_table_maps_every_paseo_row \
   test_model_selection_resolves_against_the_catalog \
@@ -731,4 +783,7 @@ fm_test_run \
   test_scout_teardown_archives_agent_and_workspace_before_slot_return \
   test_design_worker_keeps_the_plannotator_inbox \
   test_spawn_refuses_what_paseo_cannot_honor \
-  test_refused_agent_start_returns_lease_and_lost_start_keeps_it
+  test_refused_agent_start_returns_lease_and_lost_start_keeps_it \
+  test_worker_provider_is_omp_worker_unless_overridden \
+  test_hidden_list_builds_the_omp_overlay \
+  test_spawn_hands_the_overlay_to_omp_through_the_environment

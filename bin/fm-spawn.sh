@@ -858,6 +858,8 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 
 # shellcheck source=bin/fm-tasks-axi-lib.sh
 . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
+# shellcheck source=bin/fm-worker-hidden-lib.sh
+. "$SCRIPT_DIR/fm-worker-hidden-lib.sh"
 # shellcheck source=bin/fm-backlog-transition-lib.sh
 . "$SCRIPT_DIR/fm-backlog-transition-lib.sh"
 
@@ -7903,6 +7905,15 @@ spawn_paseo_agent_start() {
   case "$KIND" in ship | scout) env+=("FM_TASK_ID=$ID") ;; esac
   [ "$PLANNOTATOR_INBOX_OFF" != 1 ] || env+=(PLANNOTATOR_INBOX_TOOL=0)
   [ -z "$SPAWN_TRACEPARENT" ] || env+=("TRACEPARENT=$SPAWN_TRACEPARENT")
+  # The project's hidden skills and MCP servers reach omp as a config overlay
+  # (PI_CONFIG_FILES), so the shared provider stays unchanged.
+  local overlay="$STATE_REAL/$ID.worker-overlay.yml" overlay_rc=0
+  fm_worker_hidden_overlay "$CONFIG" "$PROJ_ABS" "$overlay" || overlay_rc=$?
+  case "$overlay_rc" in
+    0) env+=("PI_CONFIG_FILES=$overlay") ;;
+    2) ;;
+    *) echo "error: could not build the worker hidden-skills overlay for $ID from $CONFIG/worker-hidden-skills" >&2; exit 1 ;;
+  esac
   provider=${PASEO_AGENT_SELECTION%%$'\t'*}
   thinking=${PASEO_AGENT_SELECTION#*$'\t'}
   if [ -n "$PASEO_AGENT_PRIOR_ID" ] && ! fm_backend_kill paseo-agent "$PASEO_AGENT_PRIOR_ID"; then

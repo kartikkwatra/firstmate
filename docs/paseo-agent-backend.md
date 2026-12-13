@@ -14,7 +14,7 @@ Prerequisites:
 
 - The Paseo app running with its daemon reachable (`paseo status`); the adapter never starts the daemon, because it is the desktop app's own.
 - Paseo 0.17 or newer, the verified minimum.
-- Paseo's omp provider (the paseo-omp plugin) enabled, because only the omp harness runs on this backend.
+- Paseo's omp provider (the paseo-omp plugin) enabled, because only the omp harness runs on this backend, and the `omp-worker` provider described under [worker lifecycle](#worker-lifecycle).
 - The `paseo` CLI on `PATH`, or the CLI the running app names in `$PASEO_CLI`.
 - `jq` and `treehouse`.
 - The universal harness and toolchain requirements in [`configuration.md`](configuration.md#toolchain).
@@ -89,7 +89,28 @@ A model matches a catalog id exactly, or, unprefixed, the one id whose last path
 An effort must be one of that model's thinking options.
 An omitted model or effort leaves that choice to the provider.
 
-The session environment carries the exports a pane would receive: `GOTMPDIR`, `COMPACT_ADVISER_DISABLE`, `FM_TASK_INBOX`, `FM_OMP_HARNESS`, `OMP_SKIP_SETUP`, `FM_TASK_ID`, `PLANNOTATOR_INBOX_TOOL=0` for every ship and scout but a design worker, and, when configured, `LAVISH_AXI_HOST` and `TRACEPARENT`.
+Workers run on Paseo's `omp-worker` provider, which the captain defines in `~/.paseo/config.json` as a provider that extends `omp` with Paseo's agent-management tools off (`paseoTools.enabled` false), so a worker starts without tools it never uses.
+Paseo reads providers at daemon start, so a new or changed provider needs a daemon restart.
+`FM_PASEO_WORKER_PROVIDER` names another provider, for example plain `omp`.
+The provider's model catalog is the one `paseo provider models` reports for it, and a spawn refuses when the provider does not exist.
+
+### Hidden skills and MCP servers
+
+Each project can hide skills and MCP servers from its workers, so a worker's first request carries only what the project needs.
+The lists are plain text files in the home's private `config/worker-hidden-skills/` directory, owned by the captain and never tracked:
+
+- `_all.txt` applies to every project.
+- `<project>.txt` applies to one project after `_all.txt`, named after the project directory's basename or that name lowercased with spaces turned into dashes.
+- An entry is a skill name to hide, `show: <skill>` to undo an earlier hide, or `mcp: a,b` to name the only MCP servers a worker may start (the last such line wins).
+- `#` starts a comment, and a skill named nowhere stays visible, so a new skill is never hidden by accident.
+
+`bin/fm-worker-hidden-lib.sh` turns the lists into an omp config overlay (`skills.ignoredSkills` and `mcp.allowedServers`) at `state/<id>.worker-overlay.yml` and hands it to omp as `PI_CONFIG_FILES` in the agent's environment, which omp reads for that process only.
+Neither the captain's `~/.omp/agent/config.yml` nor the provider changes per project.
+omp replaces an array setting rather than merging it, so `_all.txt` repeats the skills already hidden in the captain's own config.
+A home with no `config/worker-hidden-skills/` directory, or none that applies to the project, starts workers untrimmed, and an unusable entry refuses the spawn naming the file and line.
+Teardown removes the overlay.
+
+The session environment carries the exports a pane would receive: `GOTMPDIR`, `COMPACT_ADVISER_DISABLE`, `FM_TASK_INBOX`, `FM_OMP_HARNESS`, `OMP_SKIP_SETUP`, `FM_TASK_ID`, `PI_CONFIG_FILES` when a hidden list applies, `PLANNOTATOR_INBOX_TOOL=0` for every ship and scout but a design worker, and, when configured, `LAVISH_AXI_HOST` and `TRACEPARENT`.
 A spawn that fails after the agent starts archives that agent, archives the workspace, and returns the slot only when it holds no uncommitted work.
 A start whose outcome Paseo never reported touches nothing it may be working in, and the warning names the cleanup commands.
 
