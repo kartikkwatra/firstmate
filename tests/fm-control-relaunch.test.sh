@@ -993,6 +993,31 @@ test_prefixed_recorded_harness_requires_explicit_replacement() {
   pass "fm-control relaunch: a prefixed command requires an explicit replacement harness"
 }
 
+test_model_declaring_dispatch_profile_refuses_a_modelless_relaunch_before_stop() {
+  local dir out rc meta
+  dir=$(new_case modelrequired rl-model)
+  add_ship_task "$dir" rl-model claude
+  mkdir -p "$dir/home/config"
+  printf '%s\n' '{"rules":[],"default":{"harness":"claude","model":"opus","effort":"high"}}' \
+    > "$dir/home/config/crew-dispatch.json"
+  meta="$dir/home/state/rl-model.meta"
+  cp "$meta" "$dir/meta.before"
+
+  out=$(run_control "$dir" rl-model relaunch --note "continue"); rc=$?
+  expect_code 1 "$rc" "a relaunch that resolves no model should refuse when every profile names one"
+  assert_contains "$out" "every config/crew-dispatch.json profile names a model, and task rl-model records none" \
+    "the refusal should name the missing model"
+  cmp -s "$meta" "$dir/meta.before" || fail "a refused relaunch must leave metadata byte-identical"
+  [ "$(cat "$dir/fake/command")" = claude ] || fail "a refused relaunch must leave the original agent alive"
+  [ -z "$(cat "$dir/fake/literal")" ] && [ -z "$(cat "$dir/fake/keys")" ] \
+    || fail "a refused relaunch must deliver no lifecycle input"
+
+  out=$(run_control "$dir" rl-model relaunch --model opus --note "continue"); rc=$?
+  expect_code 0 "$rc" "an explicit --model should satisfy the requirement"$'\n'"$out"
+  [ "$(meta_field "$dir" rl-model model)" = opus ] || fail "the relaunch should record the explicit model"
+  pass "fm-control relaunch: a model-declaring dispatch profile refuses a model-less relaunch before stopping the agent"
+}
+
 test_same_harness_relaunch_keeps_the_profile_axes() {
   local dir out rc
   dir=$(new_case keepprofile rl6)
@@ -3324,6 +3349,7 @@ test_secondmate_relaunch_checkpoints_child_work_and_spares_the_charter
 test_secondmate_relaunch_refuses_an_unmarked_home
 test_secondmate_checkpoint_refuses_unreadable_child_state
 test_secondmate_checkpoint_ignores_a_vanished_scratch_find_walk
+test_model_declaring_dispatch_profile_refuses_a_modelless_relaunch_before_stop
 test_concurrent_relaunch_is_refused
 test_direct_spawn_relaunch_participates_in_the_lifecycle_lock
 test_promotion_participates_in_the_lifecycle_lock_before_metadata_resolution

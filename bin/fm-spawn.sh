@@ -273,7 +273,10 @@
 #   With no harness arg, a crewmate/scout spawn resolves the CREW harness only when
 #   config/crew-dispatch.json is absent. When that file exists, crewmate/scout
 #   spawns require an explicit harness so firstmate cannot silently skip dispatch
-#   profile consultation. A --secondmate spawn is exempt and resolves the SECONDMATE
+#   profile consultation. When every profile in that file also names a model
+#   (fm-harness.sh crew-model-required), a crewmate/scout spawn or relaunch that
+#   resolves no model is refused too, except a raw launch command or hermes.
+#   A --secondmate spawn is exempt and resolves the SECONDMATE
 #   harness (config/secondmate-harness -> config/crew-harness -> own), so the
 #   secondmate-vs-crewmate split is DURABLE across every respawn (recovery,
 #   /updatefirstmate, restart). A bare adapter name (claude|codex|opencode|pi|pi-signed|grok|kimi|cursor|gemini|muse|rovo|omp|agy|devin|commandcode|cortex|kiro)
@@ -3396,6 +3399,17 @@ case "$ARG3" in
   }
   ;;
 esac
+
+# A home whose dispatch profiles all name a model has declared the model axis for
+# every crewmate and scout, so a launch without --model would silently hand that
+# choice to the harness's own default. Relaunches pass through here too, so a task
+# recorded with model=default cannot be relaunched onto that default either.
+# Hermes models are profile-owned and a raw launch carries its own command line.
+if [ "$KIND" != secondmate ] && [ -z "$MODEL" ] && [ "$RAW_LAUNCH" -eq 0 ] && [ "$HARNESS" != hermes ] \
+  && "$FM_ROOT/bin/fm-harness.sh" crew-model-required "$CONFIG/crew-dispatch.json"; then
+  echo "error: every config/crew-dispatch.json profile names a model - pass the resolved one with --model rather than leave it to the $HARNESS default" >&2
+  exit 1
+fi
 
 case "$DISPATCH_OVERRIDE" in *[![:print:]]*) echo 'error: --dispatch-override must be a printable reason' >&2; exit 1 ;; esac
 DISPATCH_RECORD="$DATA/$ID/dispatch-resolution.json"

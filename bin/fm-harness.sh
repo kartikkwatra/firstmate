@@ -19,6 +19,14 @@
 #                                        print the optional EFFORT token from
 #                                        config/secondmate-harness, or empty when absent.
 #                                        An id selects that mate's override line first.
+#        fm-harness.sh crew-model-required [<crew-dispatch.json>]
+#                                        exit 0 when the dispatch profile file
+#                                        (default config/crew-dispatch.json) exists
+#                                        and every profile it declares - each rule's
+#                                        use and the default - names a model, so a
+#                                        crewmate or scout launch must carry one;
+#                                        exit 1 otherwise, including an absent or
+#                                        unparseable file (bootstrap reports that).
 #        fm-harness.sh validate-native-effort <harness> <model> <effort>
 #                                        Refuse ultra unless the harness is pi or
 #                                        pi-signed and the model explicitly names
@@ -713,5 +721,11 @@ case "${1:-}" in
   secondmate) resolve_secondmate "${2:-}" ;;
   secondmate-model) resolve_secondmate_model "${2:-}" ;;
   secondmate-effort) resolve_secondmate_effort "${2:-}" ;;
+  crew-model-required)
+    jq -e '[((.rules // [])[] | .use), (.default // empty)]
+      | map(if type == "array" then .[] else . end)
+      | length > 0 and all(type == "object" and (.model | type) == "string" and .model != "")' \
+      "${2:-$CONFIG/crew-dispatch.json}" >/dev/null 2>&1
+    ;;
   *) detect_own ;;
 esac

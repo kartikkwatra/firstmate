@@ -1082,6 +1082,13 @@ resolve_relaunch_profile() {
   else
     TARGET_EFFORT=default
   fi
+  # The launch owner refuses a crewmate or scout launch with no model when every
+  # dispatch profile names one (fm-harness.sh crew-model-required); asking here
+  # keeps that refusal before the running agent is stopped.
+  if [ "$KIND" != secondmate ] && [ "$TARGET_MODEL" = default ] && [ "$TARGET_HARNESS" != hermes ] \
+     && "$SCRIPT_DIR/fm-harness.sh" crew-model-required "${FM_CONFIG_OVERRIDE:-$FM_HOME/config}/crew-dispatch.json"; then
+    die "every config/crew-dispatch.json profile names a model, and task $ID records none; pass --model with the model its dispatch rule resolves to"
+  fi
   if [ "$TARGET_EFFORT" = ultra ]; then
     "$SCRIPT_DIR/fm-harness.sh" validate-native-effort "$TARGET_HARNESS" "$TARGET_MODEL" "$TARGET_EFFORT" || return 1
   fi

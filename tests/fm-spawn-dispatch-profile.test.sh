@@ -493,6 +493,43 @@ test_active_dispatch_profile_allows_explicit_harness() {
   pass "a non-clear dispatch record accepts the explicit flags of the manual intake"
 }
 
+test_model_declaring_dispatch_profile_requires_explicit_model() {
+  local rec id out status
+  id=profile-model-required-z13
+  rec=$(make_spawn_case profile-model-required claude "$id")
+  read_case_record "$rec"
+  enable_dispatch_profile "$HOME_DIR"
+  record_dispatch "$HOME_DIR" "$id" ambiguous
+
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id" "$PROJ_DIR" --harness codex --effort high)
+  status=$?
+  expect_code 1 "$status" "a spawn without --model should fail when every dispatch profile names a model"
+  assert_contains "$out" "every config/crew-dispatch.json profile names a model - pass the resolved one with --model" \
+    "spawn did not explain the model requirement"
+  assert_absent "$HOME_DIR/state/$id.meta" "model refusal should happen before meta is written"
+  assert_equals '' "$(cat "$LAUNCH_LOG")" "model refusal must not create a worker"
+  pass "a dispatch profile set that names every model requires an explicit --model"
+}
+
+test_dispatch_profile_without_a_model_keeps_harness_default() {
+  local rec id out status
+  id=profile-model-optional-z13
+  rec=$(make_spawn_case profile-model-optional claude "$id")
+  read_case_record "$rec"
+  enable_dispatch_profile "$HOME_DIR"
+  jq '.default = {"harness":"codex"}' "$HOME_DIR/config/crew-dispatch.json" > "$HOME_DIR/config/nomodel.json"
+  mv "$HOME_DIR/config/nomodel.json" "$HOME_DIR/config/crew-dispatch.json"
+  record_dispatch "$HOME_DIR" "$id" ambiguous
+
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id" "$PROJ_DIR" --harness codex)
+  status=$?
+  expect_code 0 "$status" "a profile set with a model-less profile should still allow the harness default: $out"
+  assert_grep "model=default" "$HOME_DIR/state/$id.meta" "meta should record the harness-default model"
+  pass "a dispatch profile set with a model-less profile leaves --model optional"
+}
+
 test_recorded_dispatch_selection_refuses_conflicting_flags() {
   local rec id out status
   id=profile-selected-conflict-z13
@@ -3114,5 +3151,7 @@ test_keep_ai_trailers_omits_attribution_settings_and_strip_hooks
 test_keep_ai_trailers_reaches_secondmate_crew_launches
 test_claude_secondmate_launch_carries_the_attribution_policy
 test_active_dispatch_profile_does_not_block_secondmate_launch
+test_model_declaring_dispatch_profile_requires_explicit_model
+test_dispatch_profile_without_a_model_keeps_harness_default
 
 echo "# all fm-spawn-dispatch-profile tests passed"
