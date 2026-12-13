@@ -63,9 +63,9 @@
 // before_agent_start, so waiting on that event stalls every later close.
 // Consumption is tracked only so a replacement can replay a follow-up omp had
 // not consumed. An idle main consumes at before_agent_start; a streaming main
-// consumes at the user message_start carrying the exact wake text; either
-// event finishes the pending record, and a still-unconsumed record rides the
-// replacement handoff.
+// consumes at the user message_start carrying the exact wake text, and several
+// wakes omp merged into one message each count; either event finishes the
+// pending record, and a still-unconsumed record rides the replacement handoff.
 // Under Orca's native chat (`omp acp`), omp parks a follow-up sent while main
 // is idle until the captain types, so there the wake is instead handed to Orca
 // as a queued user message (.pi/extensions/lib/fm-orca-chat-send.ts owns that
@@ -616,6 +616,7 @@ const cleanupOnProcessExit = () => {
 process.once("exit", cleanupOnProcessExit);
 
 export default function (pi: ExtensionAPI) {
+  if (process.env.FM_TASK_ID) return;
   let generation = createGeneration();
   if (generationClaimable(generation)) activateGeneration(generation);
   const orcaChat = orcaChatTarget();
@@ -657,18 +658,12 @@ export default function (pi: ExtensionAPI) {
     }
     if (live.length === 0) return;
     const content = live.map((wake) => wake.content).join("\n\n");
-    for (const wake of live) {
-      if (wake.pending) wake.owner.unconsumedWakes.set(wake.pending.token, { content, pending: wake.pending });
-    }
     try {
       pi.sendMessage?.({ customType: paseoWakeType, content, display: false }, { deliverAs: "followUp", triggerTurn: true });
     } catch (error) {
       // Visible but delivered: the ordinary follow-up with the refusal appended.
       const detail = error instanceof Error ? error.message : String(error);
       const fallback = `${content}\n\nwatcher: FAILED - ${detail} This wake fell back to an omp follow-up, which Paseo shows in the chat.`;
-      for (const wake of live) {
-        if (wake.pending) wake.owner.unconsumedWakes.set(wake.pending.token, { content: fallback, pending: wake.pending });
-      }
       try {
         pi.sendUserMessage(fallback, { deliverAs: "followUp" });
       } catch {
@@ -725,14 +720,22 @@ export default function (pi: ExtensionAPI) {
     return generationIsLive(owner);
   }
 
-  // omp consumed a main follow-up: an idle main at before_agent_start, a
+  // omp consumed main follow-ups: an idle main at before_agent_start, a
   // streaming main at the user message_start that joins the running run, and a
-  // Paseo-hosted main at the custom message_start of its hidden wake. Every
-  // record carrying that exact text is consumed: wakes parked together share
-  // one message.
+  // Paseo-hosted main at the custom message_start of its hidden wake. omp can
+  // merge several queued follow-ups into one prompt or one text part (joined by
+  // a blank line), and wakes parked together share one hidden message, so every
+  // pending wake whose full content the text carries is consumed, once per
+  // occurrence. Longest content first keeps a wake from claiming text that
+  // belongs to a longer one; each matched occurrence is cut out so identical
+  // wakes need as many occurrences.
   function consumeWake(owner: SessionGeneration, text: string): void {
-    for (const [token, wake] of owner.unconsumedWakes) {
-      if (wake.content !== text) continue;
+    let remaining = text;
+    const byLength = [...owner.unconsumedWakes].sort((a, b) => b[1].content.length - a[1].content.length);
+    for (const [token, wake] of byLength) {
+      const at = remaining.indexOf(wake.content);
+      if (at < 0) continue;
+      remaining = `${remaining.slice(0, at)}\n\n${remaining.slice(at + wake.content.length)}`;
       owner.unconsumedWakes.delete(token);
       wake.pending.delivered = true;
       try {
