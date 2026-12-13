@@ -507,6 +507,86 @@ function runCdCheck(command: string): Promise<{ code: number; stderr: string }> 
   return runChecker("fm-cd-pretool-check.sh", command);
 }
 
+// omp's bash tool runs a bare `bash`/`sh` (also behind `env`) inside its own
+// process with a synthetic pid, so a lock-taking bin/ script started that way
+// finds no omp in its ancestry and cannot prove it owns the session
+// (docs/supervision-protocols/omp.md). A script run by path, or through an
+// absolute shell path, is a real child process and is not touched. `-n` is a
+// syntax check that takes no lock.
+function commandWords(command: string): string[][] {
+  const segments: string[][] = [];
+  let words: string[] = [];
+  let word = "";
+  let inWord = false;
+  let quote = "";
+  const endWord = (): void => {
+    if (inWord) words.push(word);
+    word = "";
+    inWord = false;
+  };
+  const endSegment = (): void => {
+    endWord();
+    if (words.length > 0) segments.push(words);
+    words = [];
+  };
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      else if (ch === "\\" && quote === '"' && i + 1 < command.length) word += command[++i];
+      else word += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      inWord = true;
+    } else if (ch === "\\" && i + 1 < command.length) {
+      word += command[++i];
+      inWord = true;
+    } else if (ch === ";" || ch === "|" || ch === "&" || ch === "\n" || ch === "(" || ch === ")") {
+      endSegment();
+    } else if (ch === " " || ch === "\t") {
+      endWord();
+    } else {
+      word += ch;
+      inWord = true;
+    }
+  }
+  endSegment();
+  return segments;
+}
+
+function bareShellBinScript(command: string): string | null {
+  for (const words of commandWords(command)) {
+    let i = 0;
+    while (i < words.length) {
+      const w = words[i];
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w) || w === "command" || w === "exec" || w === "time") {
+        i += 1;
+      } else if (w === "env") {
+        i += 1;
+        while (i < words.length && (words[i].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))) {
+          i += words[i] === "-u" || words[i] === "-C" || words[i] === "-S" ? 2 : 1;
+        }
+      } else {
+        break;
+      }
+    }
+    if (words[i] !== "bash" && words[i] !== "sh") continue;
+    const args = words.slice(i + 1);
+    let syntaxOnly = false;
+    for (const arg of args) {
+      if (arg === "--") continue;
+      if (arg === "-c") break;
+      if (arg.startsWith("-")) {
+        if (!arg.startsWith("--") && arg.includes("n")) syntaxOnly = true;
+        continue;
+      }
+      if (!syntaxOnly && /(^|\/)bin\/fm-[^/]+$/.test(arg)) return arg;
+      break;
+    }
+  }
+  return null;
+}
+
 export default function (pi: ExtensionAPI) {
   if (process.env.FM_TASK_ID) return;
   let sessionstartGeneration: SessionstartGeneration | null = null;
@@ -595,6 +675,15 @@ export default function (pi: ExtensionAPI) {
     if (!event || event.type !== "tool_call" || event.toolName !== "bash") return {};
     const command = String((event.input as { command?: unknown })?.command ?? "");
     if (!command) return {};
+    const inProcessScript = bareShellBinScript(command);
+    if (inProcessScript) {
+      return {
+        block: true,
+        reason:
+          `omp's bash tool runs a bare \`bash\`/\`sh\` in its own process with a synthetic pid, so ${inProcessScript} could not prove it belongs to this session. ` +
+          `Run it by path instead (\`${inProcessScript} <args>\`).`,
+      };
+    }
     const cdResult = await runCdCheck(command);
     if (cdResult.code === 2) {
       return { block: true, reason: cdResult.stderr.trim() || "denied by the cd-guard PreToolUse seatbelt" };

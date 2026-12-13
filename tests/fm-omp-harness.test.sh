@@ -698,6 +698,32 @@ const allowed = await handlers.get("tool_call")({ type: "tool_call", toolName: "
 if (allowed.block) throw new Error("an ordinary command was blocked");
 const blocked = await handlers.get("tool_call")({ type: "tool_call", toolName: "bash", input: { command: "bin/fm-watch-arm.sh &" } }, {});
 if (blocked.block !== true || !blocked.reason.includes("seatbelt")) throw new Error(`backgrounded arm was not blocked: ${JSON.stringify(blocked)}`);
+// omp's in-process shell: a bare bash/sh (or env ... bash) on a bin/fm-* script is refused; by path, absolute shell, syntax check, and non-bin scripts stand.
+for (const command of [
+  "bash bin/fm-session-start.sh",
+  "sh bin/fm-harness.sh",
+  "bash -x ./bin/fm-harness.sh",
+  "env FM_HOME=/x bash bin/fm-session-start.sh",
+  "env -u FM_TASK_ID -i bash bin/fm-wake-drain.sh",
+  "FM_HOME=/x bash /home/me/firstmate/bin/fm-lock.sh --check",
+  "cd /tmp && bash 'bin/fm-session-start.sh' | tail -3",
+]) {
+  const r = await handlers.get("tool_call")({ type: "tool_call", toolName: "bash", input: { command } }, {});
+  if (r.block !== true || !r.reason.includes("by path")) throw new Error(`in-process shell form was not refused: ${command} -> ${JSON.stringify(r)}`);
+}
+for (const command of [
+  "bin/fm-session-start.sh",
+  "/usr/bin/bash bin/fm-session-start.sh",
+  "env FM_HOME=/x /usr/bin/bash bin/fm-session-start.sh",
+  "bash -n bin/fm-spawn.sh",
+  "bash tests/fm-brief.test.sh",
+  "bash -c 'echo hi'",
+  "echo bash bin/fm-x.sh",
+  "grep -n bash bin/fm-spawn.sh",
+]) {
+  const r = await handlers.get("tool_call")({ type: "tool_call", toolName: "bash", input: { command } }, {});
+  if (r.block) throw new Error(`a permitted form was refused: ${command} -> ${JSON.stringify(r)}`);
+}
 const r1 = await handlers.get("session_stop")({ type: "session_stop", stop_hook_active: false }, {});
 if (r1?.continue !== true) throw new Error(`guard exit 2 did not compel a continuation: ${JSON.stringify(r1)}`);
 if (!r1.additionalContext.startsWith("⁣FIRSTMATE_OP: v1 turn-end-guard: ")) throw new Error(`continuation context is not typed operational input: ${r1.additionalContext}`);
@@ -713,7 +739,7 @@ EOF
   status=$?
   expect_code 0 "$status" "omp turn-end guard extension contract: $out"
   [ -z "$out" ] || fail "omp guard extension test printed output: $out"
-  pass ".omp turn-end guard: digest delivery, seatbelt block, one compelled continuation, flagged stop stands down"
+  pass ".omp turn-end guard: digest delivery, seatbelt block, in-process bash refusal, one compelled continuation, flagged stop stands down"
 }
 
 test_watch_extension_arms_and_delivers() {
