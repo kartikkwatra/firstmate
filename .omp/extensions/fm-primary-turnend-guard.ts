@@ -31,7 +31,7 @@
 // for the Run tier.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // Shared with the Pi extensions; the owner resolves bin/fm-operational-input.sh
@@ -587,6 +587,103 @@ function bareShellBinScript(command: string): string | null {
   return null;
 }
 
+// Delegation guard (docs/subagent-guard.md): bin/fm-subagent-pretool-check.sh
+// owns the scope test, the FM_ALLOW_SUBAGENT escape, and the deny text; this
+// file only decides which omp tool calls reach it. omp's own `task` tool runs
+// helper agents inside the primary's process, and in a Paseo-hosted primary the
+// Paseo MCP tools create agents, schedules, heartbeats, and workspaces that the
+// fleet records never see. Observing or stopping existing work stays allowed.
+//
+// Agent types whose work is a read-only lookup: scout and security-reviewer
+// carry an explicit tool list with no edit, write, or bash tool; reviewer adds
+// bash; the caveman plugin's investigator and reviewer carry no tool list and
+// are read-only by their prompt. Any other type, including the default `task`
+// agent when none is named, can edit.
+const readOnlyTaskAgents = new Set([
+  "scout",
+  "reviewer",
+  "security-reviewer",
+  "cavecrew-investigator",
+  "cavecrew-reviewer",
+]);
+// Paseo tools that start runnable work. The name is the bare tool name; an MCP
+// prefix is stripped by delegationToolName. send_agent_prompt is the one
+// conditional member: it reaches a worker this home already spawned.
+const paseoDelegationTools = new Set([
+  "create_agent",
+  "send_agent_prompt",
+  "create_schedule",
+  "update_schedule",
+  "run_schedule_once",
+  "resume_schedule",
+  "create_heartbeat",
+  "create_workspace",
+]);
+
+function delegationToolName(toolName: string): string {
+  const name = toolName.replace(/^_+/, "");
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
+  if (!mcp) return name.toLowerCase();
+  return mcp[1].toLowerCase().includes("paseo") ? mcp[2].toLowerCase() : "";
+}
+
+function taskAgentsAreReadOnly(input: unknown): boolean {
+  const args = (input ?? {}) as { agent?: unknown; tasks?: unknown };
+  const named = (value: unknown): string => (typeof value === "string" && value.trim() ? value.trim().toLowerCase() : "task");
+  const top = typeof args.agent === "string" ? args.agent : undefined;
+  const items = Array.isArray(args.tasks) ? args.tasks : [];
+  const types = items.length > 0
+    ? items.map((item) => named((item as { agent?: unknown } | null)?.agent ?? top))
+    : [named(top)];
+  return types.every((type) => readOnlyTaskAgents.has(type));
+}
+
+// A worker this home spawned on the paseo-agent backend records its Paseo agent
+// id in state/<id>.meta; Paseo also accepts a unique id prefix.
+function isRecordedPaseoWorker(agentId: unknown): boolean {
+  if (typeof agentId !== "string" || agentId.length < 8) return false;
+  let names: string[];
+  try {
+    names = readdirSync(state).filter((name) => name.endsWith(".meta"));
+  } catch {
+    return false;
+  }
+  for (const name of names) {
+    let text: string;
+    try {
+      text = readFileSync(`${state}/${name}`, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n")) {
+      if (line.startsWith("paseo_agent_id=") && line.slice("paseo_agent_id=".length).trim().startsWith(agentId)) return true;
+    }
+  }
+  return false;
+}
+
+function delegationToolDenied(toolName: string, input: unknown): boolean {
+  const name = delegationToolName(toolName);
+  if (name === "task") return !taskAgentsAreReadOnly(input);
+  if (!paseoDelegationTools.has(name)) return false;
+  if (name === "send_agent_prompt") return !isRecordedPaseoWorker((input as { agentId?: unknown } | null)?.agentId);
+  return true;
+}
+
+function runSubagentCheck(tool: string): Promise<{ code: number; stderr: string }> {
+  return new Promise((resolveResult) => {
+    const child = spawn(`${root}/bin/fm-subagent-pretool-check.sh`, ["--claude", "--tool", tool], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", () => resolveResult({ code: 0, stderr: "" }));
+    child.on("close", (code) => resolveResult({ code: code ?? 0, stderr }));
+  });
+}
+
 export default function (pi: ExtensionAPI) {
   if (process.env.FM_TASK_ID) return;
   let sessionstartGeneration: SessionstartGeneration | null = null;
@@ -672,7 +769,20 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on?.("tool_call", async (event) => {
-    if (!event || event.type !== "tool_call" || event.toolName !== "bash") return {};
+    if (!event || event.type !== "tool_call") return {};
+    if (event.toolName !== "bash") {
+      const toolName = String(event.toolName ?? "");
+      if (!delegationToolDenied(toolName, event.input)) return {};
+      const verdict = await runSubagentCheck(delegationToolName(toolName));
+      if (verdict.code !== 2) return {};
+      let reason = verdict.stderr.trim();
+      try {
+        reason = String(JSON.parse(reason).systemMessage ?? reason);
+      } catch {
+        // Not the guard's JSON object: surface the text as printed.
+      }
+      return { block: true, reason: reason || "denied by the delegation guard" };
+    }
     const command = String((event.input as { command?: unknown })?.command ?? "");
     if (!command) return {};
     const inProcessScript = bareShellBinScript(command);

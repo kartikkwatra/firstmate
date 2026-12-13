@@ -173,7 +173,7 @@ When that script is absent the message still defers to intake classification and
 
 ## Harness wiring
 
-Every supported primary harness was reviewed except omp, whose row below rests on its bundled material rather than a live enumeration.
+Every supported primary harness was reviewed.
 Applicability turns on one question: does the harness expose built-in delegation tools that a primary session could use instead of `bin/fm-spawn.sh`?
 
 | Harness | Delegation surface | Status |
@@ -182,9 +182,25 @@ Applicability turns on one question: does the harness expose built-in delegation
 | Antigravity | present (`invoke_subagent`, `define_subagent`) | Scoped guard wired and live-verified via `.agents/hooks.json` PreToolUse hook (`bin/fm-subagent-pretool-check.sh --agy`). |
 | Codex | none | Not applicable, verified empirically below. Codex 0.144.1 exposes no subagent, sub-task, or delegated-agent tool, so there is nothing to remove or intercept. `.codex/hooks.json` is unchanged. |
 | Grok | present, exact tokens unconfirmed | Not wired pending live verification. See below. |
-| omp | present, per bundled material | Not wired and unverified. omp ships a built-in task delegation tool: its bundled docs list `tools/task.md` and the captain-level `task.maxConcurrency` setting governs it. No Firstmate delegation seatbelt is wired for it yet, and its status stays unverified until a live tool enumeration is recorded the way the Codex row was. |
+| omp | present: its `task` tool, and in a Paseo-hosted primary the Paseo MCP tools | Wired in `.omp/extensions/fm-primary-turnend-guard.ts`'s `tool_call` handler, which decides which non-bash calls reach `bin/fm-subagent-pretool-check.sh --tool`; unit-pinned in `tests/fm-omp-harness.test.sh`, not live-verified against a Paseo-hosted omp. See "omp, wired" below. |
 | OpenCode | present, exact tokens unconfirmed | Not wired pending live verification. See below. |
 | Pi | none reported | Not wired pending live verification. See below. |
+
+### omp, wired
+
+omp's `tool_call` event reaches the turn-end guard extension for every tool, and the extension sends a call to the guard script only when it could start untracked work.
+Scope, the `FM_ALLOW_SUBAGENT=1` escape hatch, and the deny text stay owned by the script, so a worker session (`FM_TASK_ID`, where the extension stands down) and a linked task worktree behave as for Claude.
+
+- omp's `task` tool is allowed only when every helper agent type named in the call is read-only: `scout`, `reviewer`, `security-reviewer`, `cavecrew-investigator`, and `cavecrew-reviewer`.
+  An editing type such as `task`, `sonic`, or `cavecrew-builder`, any unknown type, and a call that names no type (omp then runs the default `task` agent) are denied.
+  `scout` and `security-reviewer` carry an explicit tool list with no edit, write, or bash tool in omp 19.5's agent listing; `reviewer` adds `bash`, and the caveman plugin's two read-only agents carry no tool list at all and are read-only by their prompt only.
+  Quick read-only lookups lose no work when the session restarts, which is why this one tool stays open.
+- The Paseo tools `create_agent`, `create_schedule`, `update_schedule`, `run_schedule_once`, `resume_schedule`, `create_heartbeat`, and `create_workspace` are denied; the script classifies the last two by exact name (`DELEGATION_EXACT_TOOLS`), since neither carries a delegation stem.
+  `send_agent_prompt` is denied unless its `agentId` is, or begins with at least eight characters of, a `paseo_agent_id=` recorded in `state/*.meta`, because firstmate uses it to reach idle workers it spawned.
+  Status, activity, list, inspect, pause, delete, kill, archive, and cancel tools only observe or stop existing work and stay allowed.
+- A Paseo tool name is matched bare or as `mcp__<server containing paseo>__<tool>`; another MCP server's tools are never classified.
+
+The extension enumerates the Paseo creation tools, unlike the stem match Claude gets, so a new Paseo tool that starts work needs adding to `paseoDelegationTools` there.
 
 ### Antigravity, verified and wired
 

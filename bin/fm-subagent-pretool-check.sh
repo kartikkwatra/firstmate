@@ -80,6 +80,13 @@ OBSERVE_ONLY_TOOLS='taskoutput taskstop taskget tasklist cronlist bashoutput kil
 # widen by accident.
 PLAN_ONLY_TOOLS='taskcreate taskupdate'
 
+# Exact lowercase tool names that create runnable work, a schedule, or an
+# isolated workspace although no stem above appears in them: Paseo's heartbeat
+# (a recurring self-prompt) and workspace (a worktree) creation tools, reached
+# by the omp primary extension through --tool. Whole-name only, so a read tool
+# that merely mentions a workspace is never caught.
+DELEGATION_EXACT_TOOLS='createheartbeat createworkspace'
+
 TOOL=""
 TOOL_SET=0
 CLAUDE_MODE=0
@@ -157,7 +164,7 @@ raw_may_name_delegation() {  # <payload>
   case "$1" in
     *'\u'*|*[[:cntrl:]]*) return 0 ;;
   esac
-  for stem in $DELEGATION_STEMS; do
+  for stem in $DELEGATION_STEMS $DELEGATION_EXACT_TOOLS; do
     alt=${stem:0:1}
     for ((i = 1; i < ${#stem}; i++)); do
       alt="$alt$gap${stem:i:1}"
@@ -197,6 +204,13 @@ match_delegation_stem() {  # <tool-name>
   done
   for stem in $DELEGATION_STEMS; do
     if [[ $normalized == *"$stem"* ]]; then
+      shopt -u nocasematch
+      MATCHED=$stem
+      return 0
+    fi
+  done
+  for stem in $DELEGATION_EXACT_TOOLS; do
+    if [[ $normalized == "$stem" ]]; then
       shopt -u nocasematch
       MATCHED=$stem
       return 0

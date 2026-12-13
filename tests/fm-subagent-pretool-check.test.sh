@@ -134,6 +134,20 @@ test_plan_only_exclusion_is_exact_name() {
   pass "the plan-only exclusion releases exactly two names and nothing that merely contains them"
 }
 
+test_guard_denies_paseo_heartbeat_and_workspace_creation_by_exact_name() {
+  # Neither name carries a delegation stem, yet a heartbeat is a recurring
+  # self-prompt and a workspace is a worktree. Only the exact names are denied,
+  # so a read tool that mentions a workspace stays allowed.
+  local tool
+  for tool in create_heartbeat create_workspace CreateWorkspace; do
+    expect_deny "exact-name delegation tool" "$tool"
+  done
+  for tool in inspect_workspace list_workspaces delete_heartbeat rename_workspace workspace; do
+    expect_allow "workspace or heartbeat observer" "$tool"
+  done
+  pass "heartbeat and workspace creation are denied by exact name and nothing that merely mentions them"
+}
+
 test_guard_never_classifies_mcp_tools() {
   # An MCP server names its own tools; a task or agent noun there is common and
   # has nothing to do with fleet dispatch.
@@ -377,6 +391,7 @@ reference_decision() {  # <tool-name>
   for stem in agent subagent task workflow cron schedul worktree delegate spawn dispatch handoff remote sendmessage monitor; do
     case "$normalized" in *"$stem"*) printf deny; return ;; esac
   done
+  case "$normalized" in createheartbeat|createworkspace) printf deny; return ;; esac
   printf allow
 }
 
@@ -409,6 +424,7 @@ test_guard_denies_hypothetical_future_tools
 test_guard_allows_ordinary_and_observe_only_tools
 test_guard_allows_session_local_todo_tools
 test_plan_only_exclusion_is_exact_name
+test_guard_denies_paseo_heartbeat_and_workspace_creation_by_exact_name
 test_guard_never_classifies_mcp_tools
 test_deny_message_defers_to_intake_classification
 test_escape_hatch_allows_deliberate_use

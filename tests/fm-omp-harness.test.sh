@@ -665,11 +665,18 @@ SH
 #!/usr/bin/env bash
 case "$*" in *fm-watch-arm.sh*'&'*) printf 'fm watcher-arm seatbelt: blocked\n' >&2; exit 2 ;; esac; exit 0
 SH
+  # The delegation guard stub records each tool it is asked about and denies it.
+  cat > "$repo/bin/fm-subagent-pretool-check.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${FM_SUBAGENT_LOG:?}"
+printf '{"systemMessage":"[subagent-dispatch] stub deny"}\n' >&2; exit 2
+SH
+  printf 'paseo_agent_id=0f3a9c1e-1111-4222-8333-444455556666\n' > "$home/state/fm-worker.meta"
   printf '#!/usr/bin/env bash\nexit 0\n' > "$repo/bin/fm-cd-pretool-check.sh"
   # shellcheck disable=SC2016 # $2 expands in the generated script
   printf '#!/usr/bin/env bash\nprintf "OMP DIGEST source=%%s\\n" "$2"\n' > "$repo/bin/fm-sessionstart-run.sh"
   chmod +x "$repo/bin/"*.sh
-  out=$(FM_GUARD_LOG="$TMP_ROOT/guard/guard.log" FM_HOME="$home" EXT="$repo/.omp/extensions/fm-primary-turnend-guard.ts" node --input-type=module 2>&1 <<'EOF'
+  out=$(FM_GUARD_LOG="$TMP_ROOT/guard/guard.log" FM_SUBAGENT_LOG="$TMP_ROOT/guard/subagent.log" FM_HOME="$home" EXT="$repo/.omp/extensions/fm-primary-turnend-guard.ts" node --input-type=module 2>&1 <<'EOF'
 import { pathToFileURL } from "node:url";
 import { readFileSync, existsSync } from "node:fs";
 const handlers = new Map();
@@ -724,6 +731,50 @@ for (const command of [
   const r = await handlers.get("tool_call")({ type: "tool_call", toolName: "bash", input: { command } }, {});
   if (r.block) throw new Error(`a permitted form was refused: ${command} -> ${JSON.stringify(r)}`);
 }
+// Delegation guard: only calls that could start untracked work reach the guard script.
+const guardLog = process.env.FM_SUBAGENT_LOG;
+const call = (toolName, input) => handlers.get("tool_call")({ type: "tool_call", toolName, input }, {});
+for (const [toolName, input] of [
+  ["task", { tasks: [{ agent: "task", task: "edit it" }] }],
+  ["task", { tasks: [{ agent: "scout", task: "look" }, { agent: "cavecrew-builder", task: "edit" }] }],
+  ["task", { tasks: [{ task: "no agent named means the default editing agent" }] }],
+  ["task", { agent: "sonic", tasks: [{ task: "inherits the top-level type" }] }],
+  ["mcp__paseo__create_agent", { title: "t" }],
+  ["create_agent", { title: "t" }],
+  ["_create_schedule", { cron: "* * * * *" }],
+  ["create_heartbeat", { cron: "* * * * *" }],
+  ["create_workspace", { isolation: "worktree" }],
+  ["run_schedule_once", { id: "s" }],
+  ["send_agent_prompt", { agentId: "99999999-aaaa-bbbb-cccc-dddddddddddd", prompt: "hi" }],
+  ["send_agent_prompt", { agentId: "0f3a9c1", prompt: "prefix too short to be trusted" }],
+]) {
+  const r = await call(toolName, input);
+  if (r.block !== true || r.reason !== "[subagent-dispatch] stub deny") throw new Error(`delegation call was not refused with the guard text: ${toolName} ${JSON.stringify(input)} -> ${JSON.stringify(r)}`);
+}
+for (const [toolName, input] of [
+  ["task", { tasks: [{ agent: "scout", task: "a" }, { agent: "reviewer", task: "b" }, { agent: "security-reviewer", task: "c" }] }],
+  ["task", { tasks: [{ agent: "cavecrew-investigator", task: "a" }, { agent: "cavecrew-reviewer", task: "b" }] }],
+  ["task", { agent: "scout", tasks: [{ task: "inherits the read-only top-level type" }] }],
+  ["read", { path: "x" }],
+  ["edit", { path: "x" }],
+  ["get_agent_status", { agentId: "x" }],
+  ["list_agents", {}],
+  ["get_agent_activity", { agentId: "x" }],
+  ["list_schedules", {}],
+  ["pause_schedule", { id: "s" }],
+  ["delete_schedule", { id: "s" }],
+  ["kill_agent", { agentId: "x" }],
+  ["archive_agent", { agentId: "x" }],
+  ["mcp__paseo__list_agents", {}],
+  ["mcp__other__create_agent", { title: "another server's tool is not Paseo's" }],
+  ["send_agent_prompt", { agentId: "0f3a9c1e-1111-4222-8333-444455556666", prompt: "reach the worker" }],
+  ["mcp__paseo__send_agent_prompt", { agentId: "0f3a9c1e", prompt: "prefix of a recorded worker" }],
+]) {
+  const r = await call(toolName, input);
+  if (r.block) throw new Error(`a permitted call was refused: ${toolName} ${JSON.stringify(input)} -> ${JSON.stringify(r)}`);
+}
+const asked = readFileSync(guardLog, "utf8").trim().split("\n");
+if (asked.length !== 12 || !asked.includes("--claude --tool create_workspace") || !asked.includes("--claude --tool task")) throw new Error(`guard script was asked ${asked.length} times: ${asked.join("|")}`);
 const r1 = await handlers.get("session_stop")({ type: "session_stop", stop_hook_active: false }, {});
 if (r1?.continue !== true) throw new Error(`guard exit 2 did not compel a continuation: ${JSON.stringify(r1)}`);
 if (!r1.additionalContext.startsWith("⁣FIRSTMATE_OP: v1 turn-end-guard: ")) throw new Error(`continuation context is not typed operational input: ${r1.additionalContext}`);
@@ -739,7 +790,7 @@ EOF
   status=$?
   expect_code 0 "$status" "omp turn-end guard extension contract: $out"
   [ -z "$out" ] || fail "omp guard extension test printed output: $out"
-  pass ".omp turn-end guard: digest delivery, seatbelt block, in-process bash refusal, one compelled continuation, flagged stop stands down"
+  pass ".omp turn-end guard: digest delivery, seatbelt block, in-process bash refusal, delegation guard, one compelled continuation, flagged stop stands down"
 }
 
 test_watch_extension_arms_and_delivers() {
