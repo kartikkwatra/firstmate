@@ -70,8 +70,8 @@
 #
 # VERIFIED WRITERS. `verified <harness>` exits 0 for a primary whose writers
 # were proven against the real harness to record a session's dialog from its
-# first captain prompt (docs/supervision-host.md "The dialog mirror"): Claude
-# and Cursor. The host runs the attended posture only on those
+# first captain prompt (docs/supervision-host.md "The dialog mirror"): Claude,
+# Cursor, and omp. The host runs the attended posture only on those
 # (fm_supervision_host_attended_ready), and every other primary keeps the
 # attended behavior it has without the host.
 #
@@ -96,7 +96,7 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 
-FM_HOST_MIRROR_VERIFIED='claude cursor'
+FM_HOST_MIRROR_VERIFIED='claude cursor omp'
 MIRROR_CAP=4000
 MIRROR_KEEP=200
 FEED_CAP=16000

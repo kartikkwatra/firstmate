@@ -575,16 +575,16 @@ main|omp-main-secret-8e0a" "$(entries "$home")" "both omp entries must be record
 
 test_only_proven_writers_are_verified() {
   local harness
-  for harness in claude cursor; do
+  for harness in claude cursor omp; do
     "$MIRROR" verified "$harness" || fail "$harness has proven writers but is not verified"
   done
-  for harness in codex grok opencode omp pi kimi unknown; do
+  for harness in codex grok opencode pi kimi unknown; do
     if "$MIRROR" verified "$harness"; then
       fail "$harness has no proven writer but is verified"
     fi
   done
   expect_code 2 "$("$MIRROR" verified >/dev/null 2>&1; echo $?)" "verified without a harness must be a usage error"
-  pass "only Claude and Cursor, the primaries with proven writers, have a verified dialog mirror"
+  pass "only Claude, Cursor, and omp, the primaries with proven writers, have a verified dialog mirror"
 }
 
 test_every_harness_registration_writes_the_mirror

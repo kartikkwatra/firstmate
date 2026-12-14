@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
 # Live guard for the supervision host's dialog-mirror writers
 # (bin/fm-host-mirror.sh, docs/supervision-host.md "The dialog mirror"): each
-# INSTALLED primary harness with a mirror writer (Claude and Cursor)
+# INSTALLED primary harness with a mirror writer (Claude, Cursor, and omp)
 # runs one real prompt in a fixture primary checkout that carries this repo's
-# tracked mirror registrations, and the mirror must record the captain's prompt
-# and main's reply. The writers read vendor hook payloads, so only the real
+# tracked mirror registrations (omp: its tracked extension), and the mirror
+# must record the captain's prompt and main's reply. The writers read vendor hook payloads, so only the real
 # harness can prove them. Opt-in because it submits prompts:
 #
 #   FM_HOST_MIRROR_LIVE_E2E=1 tests/fm-host-mirror-live-e2e.test.sh
 #
-# FM_HOST_MIRROR_LIVE_HARNESSES (default "claude cursor") narrows the set. An
+# FM_HOST_MIRROR_LIVE_HARNESSES (default "claude cursor omp") narrows the set. An
 # absent harness is reported, never passed over silently, and a run that
 # checked no harness fails. Cursor fires project hooks only in an interactive
 # session, and Claude must show that a turn it starts itself (its Stop-hook
 # rewake, which it submits as a prompt) is not mirrored as the captain's
-# words, so every harness runs in a private tmux server.
+# words, so every harness runs in a private tmux server. omp is proven on both
+# of its surfaces, because `verified` is per harness and not per mode: the RPC
+# path Paseo uses (omp --mode rpc over stdin, with Paseo's prompt markers and a
+# hidden run-starting message that must not be mirrored as the captain's words)
+# and the interactive composer in a private tmux server. omp runs the cheapest
+# model its catalog lists (FM_HOST_MIRROR_LIVE_OMP_MODEL overrides) and the
+# fewest prompts: three RPC turns and one interactive turn.
 # shellcheck disable=SC2016 # single-quoted scripts expand inside their own shells
 set -u
 
@@ -23,9 +29,10 @@ set -u
 # shellcheck source=bin/fm-tmux-lib.sh
 . "$ROOT/bin/fm-tmux-lib.sh"
 
-fm_live_gate opt-in FM_HOST_MIRROR_LIVE_E2E jq tmux
+fm_live_gate opt-in FM_HOST_MIRROR_LIVE_E2E jq
 
-HARNESSES=${FM_HOST_MIRROR_LIVE_HARNESSES:-claude cursor}
+HARNESSES=${FM_HOST_MIRROR_LIVE_HARNESSES:-claude cursor omp}
+OMP_MODEL=${FM_HOST_MIRROR_LIVE_OMP_MODEL:-anthropic/claude-haiku-4-5}
 LAB=$(fm_test_tmproot fm-host-mirror-live)
 SOCKET="fmhm-$$"
 PROMPT='Reply with exactly the word mirror-ok and nothing else.'
@@ -36,13 +43,16 @@ cleanup() {
   local harness
   # One private tmux server per harness, so a server that is shutting down
   # after one harness's session ends can never swallow the next session.
-  for harness in claude cursor; do
+  for harness in claude cursor omp; do
     tmux -L "$SOCKET-$harness" kill-server >/dev/null 2>&1 || true
   done
+  exec 3>&- 2>/dev/null || true
+  [ -z "$OMP_RPC_PID" ] || kill -TERM "$OMP_RPC_PID" >/dev/null 2>&1 || true
   fm_test_cleanup
 }
+OMP_RPC_PID=
 trap cleanup EXIT
-unset FM_HOME FM_ROOT_OVERRIDE FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE TMUX TMUX_PANE
+unset FM_HOME FM_ROOT_OVERRIDE FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE TMUX TMUX_PANE FM_TASK_ID PASEO_AGENT_ID
 
 # A primary checkout carrying only the tracked mirror registrations, so no
 # other hook of this repo runs in it.
@@ -57,6 +67,17 @@ make_primary() {  # <name>
     "$ROOT/.claude/settings.json" > "$root/.claude/settings.json"
   jq '.hooks |= (with_entries(.value |= map(select(.command | contains("fm-host-mirror.sh")))) | with_entries(select(.value | length > 0)))' \
     "$ROOT/.cursor/hooks.json" > "$root/.cursor/hooks.json"
+  printf '%s\n' "$root"
+}
+
+# An omp primary carries only the tracked mirror extension, copied in so its
+# root is this checkout, and loads it with --no-extensions -e, so no other
+# tracked extension runs.
+make_omp_primary() {  # <name>
+  local root
+  root=$(make_primary "$1")
+  mkdir -p "$root/.omp/extensions"
+  cp "$ROOT/.omp/extensions/fm-primary-omp-mirror.ts" "$root/.omp/extensions/"
   printf '%s\n' "$root"
 }
 
@@ -150,6 +171,9 @@ run_interactive() {  # <harness> <command> [arguments...]
       *)
         if [ "$harness" = claude ]; then
           readiness=$(claude_ready_state "$SOCKET-$harness" "$harness") && break
+        elif [ "$harness" = omp ]; then
+          # omp's status line names the model once the composer is up.
+          case "$screen" in *"${OMP_READY_TEXT:-Haiku 4.5}"*) break ;; esac
         fi ;;
     esac
     sleep 1
@@ -179,10 +203,74 @@ run_interactive() {  # <harness> <command> [arguments...]
   check "$harness" "$version" "$root"
 }
 
+# The RPC path a Paseo-hosted omp runs. PASEO_AGENT_ID with --mode rpc is what
+# makes the extension decode Paseo's prompt markers. Turn 1 is the captain's
+# prompt; a lab extension then sends one hidden run-starting message (turn 2,
+# which Firstmate's own wakes also use); turn 3 is a prompt another Paseo agent
+# sent, marked as such. Only turn 1 may be mirrored as the captain's words.
+run_omp_rpc() {  # <version>
+  local version=$1 root i peer_body marker rc
+  root=$(make_omp_primary omp-rpc)
+  cat > "$root/lab-probe.ts" <<'TS'
+let sent = false;
+export default function (pi: { on: (e: string, h: () => void) => void; sendMessage: (m: unknown, o: unknown) => void }) {
+  pi.on("agent_end", () => {
+    if (sent) return;
+    sent = true;
+    setTimeout(() => pi.sendMessage(
+      { customType: "lab-hidden-wake", content: "Reply with exactly the word mirror-hidden-ok and nothing else.", display: false },
+      { deliverAs: "followUp", triggerTurn: true }), 500);
+  });
+}
+TS
+  mkfifo "$LAB/omp-rpc.in"
+  (
+    cd "$root" &&
+      env PASEO_AGENT_ID=00000000-0000-4000-8000-00000000fm01 \
+        sh -c 'printf "%s\n" "$$" > state/.lock; exec "$@"' sh \
+        omp --mode rpc --no-session --no-extensions -e "$root/.omp/extensions/fm-primary-omp-mirror.ts" -e "$root/lab-probe.ts" \
+        --model "$OMP_MODEL" --thinking low < "$LAB/omp-rpc.in" > "$LAB/omp-rpc.log" 2> "$LAB/omp-rpc.err"
+  ) &
+  OMP_RPC_PID=$!
+  exec 3> "$LAB/omp-rpc.in"
+  i=0
+  while [ "$i" -lt 240 ] && ! grep -q '"type":"ready"' "$LAB/omp-rpc.log" 2>/dev/null; do sleep 0.5; i=$((i + 1)); done
+  grep -q '"type":"ready"' "$LAB/omp-rpc.log" || fail "omp $version: the rpc process never became ready: $(tail -3 "$LAB/omp-rpc.err")"
+  jq -cn --arg m "$PROMPT" '{id: "p1", type: "prompt", message: $m}' >&3
+  i=0
+  while [ "$i" -lt 360 ] && ! { mirrored "$root" captain "$PROMPT" && mirrored "$root" main mirror-ok && mirrored "$root" main mirror-hidden-ok; }; do sleep 0.5; i=$((i + 1)); done
+  mirrored "$root" captain "$PROMPT" || fail "omp $version (rpc): the captain prompt was not mirrored: $(cat "$root/state/.host-mirror.jsonl" 2>/dev/null)"
+  mirrored "$root" main mirror-ok || fail "omp $version (rpc): main's reply was not mirrored (session_stop): $(cat "$root/state/.host-mirror.jsonl" 2>/dev/null)"
+  mirrored "$root" main mirror-hidden-ok || fail "omp $version (rpc): the hidden run-starting turn never ran or its reply was not mirrored: $(cat "$root/state/.host-mirror.jsonl" 2>/dev/null)"
+  peer_body='Reply with exactly the word mirror-peer-ok and nothing else.'
+  marker=$(printf '\n\n<paseo-message kind="agent-message" message-id="lab-peer-1" source-agent-id="lab-peer" length="%s"/>' "${#peer_body}")
+  jq -cn --arg m "$peer_body$marker" '{id: "p2", type: "prompt", message: $m}' >&3
+  i=0
+  while [ "$i" -lt 360 ] && ! mirrored "$root" main mirror-peer-ok; do sleep 0.5; i=$((i + 1)); done
+  mirrored "$root" main mirror-peer-ok || fail "omp $version (rpc): the Paseo-marked turn never ran, so the guard proved nothing about it: $(cat "$root/state/.host-mirror.jsonl" 2>/dev/null)"
+  rc=$(jq -r 'select(.tag == "captain") | .text' "$root/state/.host-mirror.jsonl" | grep -c .)
+  [ "$rc" -eq 1 ] || fail "omp $version (rpc): expected exactly the captain's prompt as captain dialog, found $rc: $(cat "$root/state/.host-mirror.jsonl")"
+  if jq -r 'select(.tag == "captain") | .text' "$root/state/.host-mirror.jsonl" | grep -E 'mirror-peer-ok|mirror-hidden-ok|paseo-message' >/dev/null; then
+    fail "omp $version (rpc): a Paseo-marked or harness-started turn was mirrored as the captain's words: $(cat "$root/state/.host-mirror.jsonl")"
+  fi
+  exec 3>&-
+  kill -TERM "$OMP_RPC_PID" >/dev/null 2>&1 || true
+  OMP_RPC_PID=
+  printf 'ok - omp %s (rpc, Paseo path): the captain prompt and main reply were mirrored; a Paseo agent-message turn and a hidden run-starting turn were not mirrored as the captain\n' "$version"
+  CHECKED=$((CHECKED + 1))
+}
+
+run_omp_interactive() {
+  local root
+  root=$(make_omp_primary omp)
+  run_interactive omp omp --no-extensions -e "$root/.omp/extensions/fm-primary-omp-mirror.ts" --model "$OMP_MODEL" --thinking low --no-session
+}
+
 for harness in $HARNESSES; do
   case "$harness" in
     claude) bin=$harness ;;
     cursor) bin='cursor-agent' ;;
+    omp) bin=omp ;;
     *) fail "unknown harness in FM_HOST_MIRROR_LIVE_HARNESSES: $harness" ;;
   esac
   if ! command -v "$bin" >/dev/null 2>&1; then
@@ -191,8 +279,19 @@ for harness in $HARNESSES; do
     continue
   fi
   case "$harness" in
+    omp)
+      run_omp_rpc "$("$bin" --version 2>/dev/null | head -n 1)"
+      ;;
+  esac
+  if ! command -v tmux >/dev/null 2>&1; then
+    printf 'absent - tmux is not installed, so the %s interactive path was not checked\n' "$harness"
+    ABSENT="$ABSENT $harness-tmux"
+    continue
+  fi
+  case "$harness" in
     claude) run_claude ;;
     cursor) run_interactive cursor cursor-agent ;;
+    omp) run_omp_interactive ;;
   esac
 done
 

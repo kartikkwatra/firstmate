@@ -377,14 +377,14 @@ test_attended_close_that_turns_main_only_before_its_turn_passes_to_main() {
 
 
 # Grok and OpenCode have no mirror writer, because they cannot record a
-# session's first captain prompt, and neither Codex nor omp has a proven one,
-# so none of them has a verified dialog mirror: every attended close reaches
+# session's first captain prompt, and Codex has no proven one, so none of them
+# has a verified dialog mirror: every attended close reaches
 # main as without the host, while the away posture, which needs no mirror,
 # still runs on the engine.
 
 test_primary_without_a_verified_mirror_runs_away_only() {
   local home harness
-  for harness in grok opencode omp codex; do
+  for harness in grok opencode codex; do
     home=$(make_home "attended-$harness" attended claude)
     FM_SUPERVISION_HOST_PRIMARY=$harness start_host "$home"
     wait_until 150 watcher_live "$home" || fail "$harness: the host never started a watcher cycle"
