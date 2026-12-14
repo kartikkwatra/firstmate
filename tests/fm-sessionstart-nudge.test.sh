@@ -1002,6 +1002,32 @@ test_run_resume_delegates_to_the_nudge() {
   pass "run wrapper: resume delegates to the nudge instead of re-running the digest"
 }
 
+# A lock this session took without a startup behind it (the omp watch extension
+# does this at process start) would leave the nudge silent, so the open would
+# deliver nothing: resume, reload, and fork finish that startup, then go quiet
+# once it is complete.
+test_run_resume_finishes_a_startup_the_lock_has_none_behind() {
+  local root source out status
+  for source in resume reload fork; do
+    root="$TMP_ROOT/run-$source-unfinished"
+    make_run_primary "$root"
+    FM_ROOT_OVERRIDE="$root" FM_HOME="$root" "$ROOT/bin/fm-lock.sh" >/dev/null 2>&1 \
+      || fail "fixture: could not take the lock before a $source open"
+    assert_absent "$root/state/.session-start-complete" "fixture: a bare lock recorded a completed startup"
+    status=0
+    out=$(run_hook "$root" --source "$source" </dev/null) || status=$?
+    expect_code 0 "$status" "run wrapper $source with a lock and no completed startup"
+    assert_contains "$out" "$FULL_BANNER$root" "$source skipped the startup its lock had none behind"
+    assert_not_contains "$out" "FIRSTMATE_OP" "$source answered with the nudge the held lock would have silenced"
+    assert_present "$root/state/.session-start-complete" "$source did not finish the startup"
+    status=0
+    out=$(run_hook "$root" --source "$source" </dev/null) || status=$?
+    expect_code 0 "$status" "run wrapper $source after a completed startup"
+    [ -z "$out" ] || fail "$source repeated the digest once startup was complete: $out"
+  done
+  pass "run wrapper: resume, reload, and fork finish a startup an already-held lock never ran, then stay silent"
+}
+
 test_run_reads_source_from_the_hook_payload() {
   local root="$TMP_ROOT/run-payload" out status=0
   make_run_primary "$root"
@@ -1135,6 +1161,7 @@ test_run_compact_without_completion_refreshes_before_finishing_startup
 test_run_clear_without_completion_finishes_startup
 test_run_clear_rejects_previous_owner_completion
 test_run_resume_delegates_to_the_nudge
+test_run_resume_finishes_a_startup_the_lock_has_none_behind
 test_run_reads_source_from_the_hook_payload
 test_run_unknown_source_takes_the_helm
 test_run_gate_and_scope_are_silent

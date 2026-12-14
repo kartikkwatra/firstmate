@@ -46,6 +46,22 @@
 // handoff carries actionable closes that were still pending delivery; its
 // durable state lives at state/extensions/omp-primary-watch/session-replacement-actionable.json.
 // Stale callbacks from a prior generation are no-ops against the active replacement.
+// Process-start autostart (stated once here): the session-start runner takes
+// the lock for the model, so without this the lock and the watcher wait for
+// main's first turn, which a restarted process (a Paseo restart) does not get
+// until the captain writes. The first session_start of a process therefore
+// takes the lock itself and arms its generation with no model turn, but only
+// when it can prove that is safe and useful: the lock is free or held by a dead
+// owner (a live holder, or a record that cannot be read, leaves the first-turn
+// path untouched), this home records a direct report (state/*.meta, so an idle
+// restart starts nothing and spends no tokens), and no away-mode daemon
+// (state/.afk) owns supervision. bin/fm-lock.sh, run as this process's child,
+// takes the lock, so the owner it records is this omp process exactly as it is
+// when main's own bash call takes it. A later session_start (/new, /resume,
+// /fork, a Paseo reconnect) never autostarts. The digest and its sweeps stay
+// main's first turn: bin/fm-sessionstart-run.sh finishes a startup whose lock
+// is already this session's, so main still receives the digest first.
+//
 // A task sub-agent runs in the primary's process and cwd, so it binds this
 // module while the primary's generation is live. A session may claim a
 // generation only when none is live under another session, so a sub-agent
@@ -88,7 +104,7 @@
 // sent wake is consumed at the custom message_start carrying its exact text.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // typebox resolves inside omp's extension loader (verified, omp 18.1.11); the
@@ -191,6 +207,9 @@ const armReadyTimeoutMs = positiveInteger(
   process.platform === "win32" ? 35000 : 12000,
 );
 const hostReadyTimeoutMs = Math.max(armReadyTimeoutMs, 30000);
+// Bound on the lock script an autostart waits for: it queues behind a
+// concurrent acquirer, and only a live acquirer ever delays it.
+const autostartLockTimeoutMs = 30000;
 const armRetireTimeoutMs = positiveInteger("FM_WATCH_ARM_RETIRE_TIMEOUT_MS", 1000);
 const repairOnlyHint = "call fm_watch_arm_omp again only after a later notification says the cycle is missing, failed, or unhealthy";
 const shuttingDownMessage = "watcher: not armed - omp session is shutting down";
@@ -281,6 +300,21 @@ function markLoaded(): void {
   mkdirSync(state, { recursive: true });
   writeFileSync(marker, `${extensionVersion}\n${process.pid}\n`);
 }
+
+// Whether this home records a direct report: the state/*.meta glob the watcher
+// walks, which skips dotfiles.
+function liveWorkRecorded(): boolean {
+  try {
+    return readdirSync(state).some((name) => name.endsWith(".meta") && !name.startsWith("."));
+  } catch {
+    return false;
+  }
+}
+
+// One flag per process, shared by every factory bind of this module, so only
+// the process's first session_start can autostart.
+type ProcessStartGlobal = typeof globalThis & { __firstmateOmpWatchProcessStarted?: boolean };
+const processStartGlobal = globalThis as ProcessStartGlobal;
 
 function actionableLine(output: string): string {
   const lines = output.split(/\r?\n/);
@@ -1266,13 +1300,49 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  // Process-start autostart (header): take the lock through bin/fm-lock.sh as
+  // this process's child, then arm exactly as an owning session_start does.
+  // Nothing here surfaces a refusal; the first-turn path stays as it was.
+  function autostartWatch(owner: SessionGeneration): void {
+    if (!liveWorkRecorded() || existsSync(`${state}/.afk`)) return;
+    let lockChild: ChildProcess;
+    try {
+      lockChild = spawn(`${fmRoot}/bin/fm-lock.sh`, [], {
+        cwd: fmRoot,
+        env: { ...process.env, FM_HOME: fmHome, FM_STATE_OVERRIDE: state, FM_ROOT_OVERRIDE: fmRoot },
+        stdio: "ignore",
+      });
+    } catch {
+      return;
+    }
+    const timer = setTimeout(() => lockChild.kill("SIGTERM"), autostartLockTimeoutMs);
+    timer.unref();
+    lockChild.on("error", () => clearTimeout(timer));
+    lockChild.on("close", (code: number | null) => {
+      clearTimeout(timer);
+      if (code !== 0 || !generationIsLive(owner) || lockOwnership() !== "owned") return;
+      try {
+        activateOwnedWatch(owner);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        surfaceFailure(owner, `watcher: FAILED - omp extension could not autostart the watcher at process start\n${detail}`);
+      }
+    });
+  }
+
   pi.on?.("session_start", async (_event, ctx) => {
     if (ctx) hostContext = ctx;
     if (generation.stopping) generation = createGeneration();
     markLoaded();
+    const processStart = !processStartGlobal.__firstmateOmpWatchProcessStarted;
+    processStartGlobal.__firstmateOmpWatchProcessStarted = true;
     if (!generationClaimable(generation)) return;
     activateGeneration(generation);
-    if (lockOwnership() !== "owned") return;
+    const ownership = lockOwnership();
+    if (ownership !== "owned") {
+      if (processStart && ownership === "missing") autostartWatch(generation);
+      return;
+    }
     activateOwnedWatch(generation);
   });
   pi.on?.("session_shutdown", async () => {

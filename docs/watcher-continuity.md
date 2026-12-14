@@ -78,6 +78,22 @@ omp's replacement follows its own generation-owner contract in `.omp/extensions/
 - It retires the predecessor arm at replacement shutdown instead of retaining it across the handoff.
 - It reports no shutdown reason, so every shutdown with a pending actionable close persists the handoff for the next owning `session_start` to replay.
 
+### omp process start
+
+A new omp process starts the watcher cycle without waiting for main's first turn, so a worker that finishes while a restarted primary sits idle still wakes it.
+Only the first `session_start` of a process does this; `/new`, `/resume`, `/fork`, and a Paseo reconnect that reuses the process take the replacement path above.
+It runs only when all of these hold:
+
+- No live session holds the lock and the lock record is readable; a free or dead-owner lock qualifies.
+- The home records a direct report in `state/*.meta`, so an idle restart starts no watcher and spends no tokens.
+- `state/.afk` does not exist, because an away-mode daemon owns supervision there.
+
+The extension then runs `bin/fm-lock.sh` as its own child, so the recorded owner is the omp process, and arms exactly as an owning `session_start` does.
+A refused lock leaves the first-turn path as it was.
+Startup is not marked complete by this, so `bin/fm-sessionstart-run.sh` still delivers the digest at the first turn; [`sessionstart-nudge.md`](sessionstart-nudge.md#omp) owns that routing.
+A later `fm_watch_arm_omp` call is the ownership no-op.
+The extension header owns the contract and `tests/fm-omp-harness.test.sh` the portable regression.
+
 ### Cursor stop hook
 
 Cursor's `.cursor/hooks.json` `stop` hook (`bin/fm-turnend-guard-cursor.sh`) owns routine tokenless re-arm for a Cursor primary.

@@ -68,7 +68,7 @@ A re-emit (`--reemit`) reprints a compact digest, with bulky sections as pointer
 | --- | --- | --- |
 | `startup`, `new` | Full digest | This is a true session start that has not taken the helm; Pi CLI continuations are refined to `resume` by the adapter before reaching this boundary. |
 | `clear`, `compact` | `--reemit` after a proven complete startup, otherwise full digest | This process normally has the helm and lost only its context, but an earlier hook may have been truncated after acquiring the lock. |
-| `resume`, `reload`, `fork` | Delegate to the nudge wrapper | Prior context is restored, so re-running is redundant when the lock is still ours and an instruction is enough when a new process resumed an old session. |
+| `resume`, `reload`, `fork` | Delegate to the nudge wrapper, unless the lock is already this session's with no completed startup, which gets the full digest | Prior context is restored, so re-running is redundant when the lock is still ours and an instruction is enough when a new process resumed an old session. A lock taken without a startup behind it (the omp watch extension's [process-start autostart](watcher-continuity.md#omp-process-start)) would silence the nudge, so that open finishes the startup as `clear` and `compact` do. |
 | unreadable or unrecognized | Full digest | Taking the helm redundantly is cheap and idempotent; not taking it is the bug this tier exists to fix. |
 
 ### Change from the previous nudge matcher
@@ -371,6 +371,8 @@ So the source is derived following the Cursor precedent:
 | A later in-process start (`/new`, `/resume`, `/fork`) | `clear` |
 
 A later in-process `clear` re-emits only when this lock owner completed a full startup.
+The watch extension may take the lock at the process's first `session_start` before this digest runs.
+A `startup` open then runs the full digest as usual, and a `resume` open finds a lock with no completed startup and runs it too, so the digest still reaches the first turn.
 `before_agent_start` message delivery was verified to reach model context on 18.1.11.
 
 ### Antigravity (agy)

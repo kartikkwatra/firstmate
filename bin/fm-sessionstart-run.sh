@@ -33,6 +33,12 @@
 #                           this process still holds the lock (the nudge stays
 #                           silent) and a plain instruction is enough when a new
 #                           process resumed an old session (the nudge fires).
+#                           The one exception is a lock this process holds with
+#                           no completed startup behind it, which the nudge
+#                           would leave silent: the omp watch extension takes
+#                           the lock at process start when workers are running
+#                           (docs/sessionstart-nudge.md "omp"). That open gets
+#                           the full digest, as clear and compact do.
 #
 # Every ordinary transport path exits 0, exactly like the nudge wrapper: a
 # Claude SessionStart exit 2 blocks session initialization, so a failed session
@@ -139,7 +145,11 @@ fi
 
 case "$SOURCE" in
   resume|reload|fork)
-    exec "$SCRIPT_DIR/fm-sessionstart-nudge.sh"
+    if fm_session_lock_owned_by_self "$STATE" && ! session_start_completed; then
+      "$SCRIPT_DIR/fm-session-start.sh" --source "$SOURCE" || true
+    else
+      exec "$SCRIPT_DIR/fm-sessionstart-nudge.sh"
+    fi
     ;;
   clear|compact)
     if session_start_completed; then

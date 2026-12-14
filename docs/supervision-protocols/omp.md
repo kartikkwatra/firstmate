@@ -5,7 +5,7 @@ When this session owns supervision and away mode is not active:
    After handling all emitted wakes and reconciling open decisions and unread status lines, run the exact `--ack-through` command printed as `WAKE_ACK_REQUIRED`; until then the work remains durable for idempotent re-handling after interruption.
 2. Confirm the omp primary auto-loaded both project extensions from `.omp/extensions/`; omp has no project-trust gate, so a plain `omp` started with this home as its working directory loads them with no dialog.
    If `bin/fm-session-start.sh` reported the omp extensions as not loaded, __FM_OMP_RESTART_LONG__.
-3. Initial process cycle only: make the one required `fm_watch_arm_omp` call; if startup already owned the fleet lock, this is an ownership-based no-op.
+3. Initial process cycle only: make the one required `fm_watch_arm_omp` call; if startup already owned the fleet lock, or the extension already started the cycle at process start (step 6), this is an ownership-based no-op.
    Use `/fm-watch-arm-omp` only as a human-entered fallback.
    Never run `bin/fm-watch-arm.sh` through omp's bash tool because that foreground arm can wedge the agent and bypasses extension-owned cleanup.
 4. If the extension says no live session holds the lock, run `bin/fm-session-start.sh` to reclaim the session lock, then call `fm_watch_arm_omp` again.
@@ -13,14 +13,17 @@ When this session owns supervision and away mode is not active:
    Run every `bin/` script by path (`bin/fm-x.sh args`), never as `bash bin/fm-x.sh` or `env ... bash bin/fm-x.sh`: omp's bash tool runs a bare `bash` in its own process with a synthetic pid, so the script finds no omp in its ancestry and cannot prove it owns the session; the pre-tool seatbelt denies those forms.
    A `name`d call runs under omp's daemon broker, which every omp in this directory shares, so its ancestry does not identify this session; `bin/fm-lock.sh` refuses it and says so.
 5. The extension starts `bin/fm-watch-arm.sh --restart`, keeps the child attached to the live omp process, and owns every later successor launch.
-6. Ordinary same-process session replacement (`/new`, `/resume`, `/fork`) retires only the prior generation; when the replacement owns the fleet lock, its `session_start` arms the new generation without a model turn or another `fm_watch_arm_omp` call.
+6. A new omp process (a Paseo restart, or a fresh omp started in this home) whose home records a direct report in `state/*.meta` takes the fleet lock and starts the cycle at its first `session_start`, with no model turn, so a worker that finishes before the captain's first message still wakes this session.
+   It does nothing when the home records no worker, when a live session holds the lock or the lock cannot be read, when `state/.afk` exists, or when the lock script refuses; the first turn then runs `bin/fm-session-start.sh` and calls `fm_watch_arm_omp` as in steps 3 and 4.
+   The session-start digest still reaches this session at its first turn.
+7. Ordinary same-process session replacement (`/new`, `/resume`, `/fork`) and a Paseo reconnect that reuses the process retire only the prior generation and never start from process start; when the replacement owns the fleet lock, its `session_start` arms the new generation without a model turn or another `fm_watch_arm_omp` call.
    The generation-owner contract and in-flight actionable-close handoff live in `.omp/extensions/fm-primary-omp-watch.ts`; because omp reports no shutdown reason, every shutdown with a pending actionable close persists the handoff, and the next owning `session_start` in any process replays it.
-7. After an actionable child close, the extension rechecks session-lock ownership and verifies one successor before it delivers the follow-up wake; its bounded fallback is defined in `docs/watcher-continuity.md`.
-8. Ordinary work, turn completion, and ordinary signal, stale, check, heartbeat, or other wake handling: do not call `fm_watch_arm_omp` again because continuity is extension-owned rather than model-memory-owned.
-9. An unexpected child close enters bounded exponential retry, and an exhausted retry or lost session lock is surfaced as a watcher failure instead of disappearing.
-10. Missing, failed, or unhealthy cycle only: if a later notification explicitly reports one of those repair conditions, drain queued wakes, inspect the failure text, call `fm_watch_arm_omp`, and __FM_OMP_RESTART_SHORT__ if the extensions are not loaded.
+8. After an actionable child close, the extension rechecks session-lock ownership and verifies one successor before it delivers the follow-up wake; its bounded fallback is defined in `docs/watcher-continuity.md`.
+9. Ordinary work, turn completion, and ordinary signal, stale, check, heartbeat, or other wake handling: do not call `fm_watch_arm_omp` again because continuity is extension-owned rather than model-memory-owned.
+10. An unexpected child close enters bounded exponential retry, and an exhausted retry or lost session lock is surfaced as a watcher failure instead of disappearing.
+11. Missing, failed, or unhealthy cycle only: if a later notification explicitly reports one of those repair conditions, drain queued wakes, inspect the failure text, call `fm_watch_arm_omp`, and __FM_OMP_RESTART_SHORT__ if the extensions are not loaded.
    A redundant call while the extension owns an arm child or scheduled retry is an ownership-based `watcher: unchanged` no-op, not an independent health claim.
-11. Never use shell `&` for watcher supervision.
+12. Never use shell `&` for watcher supervision.
    The arm mechanism above is extension-owned, not a model tool call, but a manual recovery probe that backgrounds, pipes, or bundles the arm is denied automatically by the pre-tool seatbelt (`bin/fm-arm-pretool-check.sh`, wired into the turn-end guard extension at `__FM_OMP_TURNEND_EXT__`).
 
 The turn-end guard on omp is structural, not advisory: `__FM_OMP_TURNEND_EXT__` answers omp's blocking `session_stop` hook, and when `bin/fm-turnend-guard.sh` returns 2 it forces one continuation carrying the guard text, bounded to one per turn by the `stop_hook_active` flag omp sets on the continuation's own stop.

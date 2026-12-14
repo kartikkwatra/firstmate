@@ -166,6 +166,7 @@ Grok and OpenCode have no writer, because their session takes the fleet lock dur
 omp's writer is the tracked extension `.omp/extensions/fm-primary-omp-mirror.ts`, which sends `bin/fm-host-mirror.sh hook omp` the text of omp's `input` event (a captain prompt, from the composer or an RPC prompt, steer, or follow-up) and of its `session_stop` event (main's final assistant message).
 Programmatic messages never raise `input`, so Firstmate's own hidden wakes, the session-start digest, and the turn-end guard's continuation cannot be mirrored as the captain's words.
 The session-start runner takes the fleet lock after `session_start`, so a prompt that arrives first waits, in order, until this omp process owns the lock and is dropped only after a bounded wait.
+A home that records a worker has its watch extension take that lock itself at a new process's first `session_start`, as [omp process start](watcher-continuity.md#omp-process-start) describes.
 Under a Paseo-hosted primary, Paseo delivers other agents' messages, agent notifications, change-request updates, and schedule fires through the same `input` event, each marked with a trailing `<paseo-message kind="..."/>`; only unmarked text and `kind="user-message"` bodies are the captain's, and the extension drops every other kind and any marker it cannot parse whole.
 
 ## One wake

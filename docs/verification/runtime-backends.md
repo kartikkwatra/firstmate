@@ -3817,6 +3817,16 @@ The portable cases ran on macOS only; the Linux procps shape (`comm` is the exec
 omp publishes no harness marker: `PI_CODING_AGENT` is absent from the binary, and the default profile sets neither `PI_CODING_AGENT_DIR` nor `OMP_PROFILE` in the process environment.
 `FM_OMP_HARNESS=omp` is Firstmate's own launch marker and wins over an inherited `CLAUDECODE` only under a real omp ancestor; `tests/fm-omp-harness.test.sh` pins both directions with real processes.
 
+The same token-free guard also proves the watch extension's [process-start autostart](../watcher-continuity.md#omp-process-start): the prompt-less omp loads the tracked `.omp/extensions/fm-primary-omp-watch.ts` against a lab home that records one worker, and the guard passes only when the first `session_start` made the lock name the omp process and started the arm, with no completed startup recorded.
+
+```text
+bash tests/fm-omp-primary-live-e2e.test.sh
+ok - omp omp/19.6.0 (compiled-binary): detected as omp and acquired the session lock with no model tokens
+ok - omp omp/19.6.0 (compiled-binary): a recorded worker made the first session_start take the lock as the omp process and start the watcher with no prompt
+```
+
+Run on 2026-12-14 against omp 19.6.0, the compiled binary at `~/.local/bin/omp`, on Linux x64 outside any omp process tree.
+
 ### Composer
 
 Under the captain's `unicode` symbol preset the idle screen through Herdr was a bare `❯` (U+276F) row followed directly by the status row:

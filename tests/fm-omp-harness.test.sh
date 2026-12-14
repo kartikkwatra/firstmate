@@ -1736,6 +1736,186 @@ EOF
   pass ".omp watch extension: a supervision-host branch-outcome close reaches an idle Paseo-hosted main as one hidden run-starting message"
 }
 
+# --- 6b. Process-start autostart -------------------------------------------------
+#
+# A new omp process whose home records a direct report takes the session lock
+# and starts the watcher at its first session_start, with no model turn, and
+# does nothing else in any other state. Each scenario is its own node process
+# because "first session_start of the process" is process state. The default
+# variant stands a stub in for bin/fm-lock.sh; the real variant runs the real
+# lock script beneath a node process named omp, so the lock owner it records
+# must be the process the extension itself checks ownership against.
+
+run_autostart_scenario() {  # <scenario> [fake|real]
+  local scenario=$1 variant=${2:-fake} repo home log out status runner=node other="" f
+  repo="$TMP_ROOT/autostart-$scenario-$variant/repo"; home="$TMP_ROOT/autostart-$scenario-$variant/home"
+  log="$TMP_ROOT/autostart-$scenario-$variant/arm.log"
+  install_omp_extension_fixture "$repo"
+  mkdir -p "$home/state"
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = --handling-delivered ]; then exit 0; fi
+printf 'arm-run\n' >> "${FM_ARM_LOG:?}"
+printf 'watcher: started pid=%s (beacon 0s) recovery-generation=gen-%s\n' "$$" "$(grep -c '^arm-run' "$FM_ARM_LOG")"
+if [ "$(grep -c '^arm-run' "$FM_ARM_LOG")" -eq 1 ] && [ "${FM_FAKE_ARM_WAKE:-0}" = 1 ]; then
+  sleep 1
+  printf 'signal: omp-autostart done\n'
+  exit 0
+fi
+sleep 30
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  if [ "$variant" = real ]; then
+    for f in "$ROOT"/bin/*; do
+      [ -e "$repo/bin/${f##*/}" ] || ln -s "$f" "$repo/bin/${f##*/}"
+    done
+    mkdir -p "$TMP_ROOT/autostart-named"
+    ln -sf "$(command -v node)" "$TMP_ROOT/autostart-named/omp"
+    runner="$TMP_ROOT/autostart-named/omp"
+  else
+    cat > "$repo/bin/fm-lock.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'lock-run\n' >> "${FM_ARM_LOG:?}"
+[ "${FM_FAKE_LOCK_REFUSE:-0}" = 1 ] && exit 1
+printf '%s\n' "$PPID" > "${FM_HOME:?}/state/.lock"
+SH
+    chmod +x "$repo/bin/fm-lock.sh"
+  fi
+  case "$scenario" in
+    idle|later) ;;
+    *) : > "$home/state/worker.meta" ;;
+  esac
+  case "$scenario" in
+    held)
+      sleep 60 &
+      other=$!
+      printf '%s\n' "$other" > "$home/state/.lock"
+      ;;
+    unverifiable) printf 'not-a-pid\n' > "$home/state/.lock" ;;
+    stale)
+      sleep 0 &
+      other=$!
+      wait "$other"
+      printf '%s\n' "$other" > "$home/state/.lock"
+      ;;
+    afk) : > "$home/state/.afk" ;;
+  esac
+  out=$(env -u CLAUDE_PID -u CLAUDE_CODE_SESSION_ID FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$log" \
+    FM_OMP_ARM_READY_TIMEOUT_MS=3000 FM_WATCH_REARM_RETRY_LIMIT=1 FM_WATCH_REARM_RETRY_BASE_MS=5 FM_WATCH_REARM_RETRY_MAX_MS=10 \
+    FM_FAKE_ARM_WAKE=1 FM_FAKE_LOCK_REFUSE="$([ "$scenario" = refused ] && echo 1 || echo 0)" \
+    SCENARIO="$scenario" VARIANT="$variant" EXT="$repo/.omp/extensions/fm-primary-omp-watch.ts" "$runner" --input-type=module 2>&1 <<'EOF'
+import { pathToFileURL } from "node:url";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const { FM_HOME: home, FM_ARM_LOG: log, SCENARIO: scenario, VARIANT: variant } = process.env;
+const lockFile = `${home}/state/.lock`;
+const rows = () => (existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : []);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (done, ms = 8000) => {
+  for (let waited = 0; waited < ms; waited += 50) {
+    if (done()) return true;
+    await sleep(50);
+  }
+  return false;
+};
+const handlers = new Map(); let tool = null; const sent = [];
+const pi = {
+  on(e, h) { handlers.set(e, h); },
+  registerCommand() {},
+  registerTool(t) { tool = t; },
+  sendUserMessage(m, o) { sent.push({ m, o }); return undefined; },
+};
+const mod = await import(pathToFileURL(process.env.EXT).href);
+mod.default(pi);
+const start = () => handlers.get("session_start")({ type: "session_start" }, {});
+// Long enough for a wrongly started lock script and arm to have run.
+const settle = () => sleep(700);
+const expectRows = (want, why) => {
+  const got = rows().join(",");
+  if (got !== want) throw new Error(`${why}: expected [${want}], saw [${got}]`);
+};
+const lockOwner = () => readFileSync(lockFile, "utf8").split("\n")[0];
+if (scenario === "fresh" || scenario === "stale") {
+  const staleLock = scenario === "stale" ? lockOwner() : "";
+  await start();
+  if (!(await until(() => rows().includes("arm-run")))) throw new Error(`no autostart: ${rows()}`);
+  if (lockOwner() !== String(process.pid)) throw new Error(`the lock must name this process, saw ${lockOwner()}`);
+  if (staleLock && lockOwner() === staleLock) throw new Error("a dead owner's lock was not reclaimed");
+  if (variant === "real") {
+    if (rows()[0] !== "arm-run") throw new Error(`the real lock script must precede the arm: ${rows()}`);
+    if (existsSync(`${home}/state/.session-start-complete`)) throw new Error("taking the lock must not record a completed startup");
+  } else if (rows()[0] !== "lock-run") {
+    throw new Error(`the lock must be taken before the arm: ${rows()}`);
+  }
+  // Main's first turn finds the watcher already armed: its one call is the ownership no-op.
+  const again = (await tool.execute()).content[0].text;
+  if (!/^watcher: unchanged - omp extension already owns an arm child/.test(again)) throw new Error(`first-turn arm was not a no-op: ${again}`);
+  // A wake raised before any captain message reaches main as one follow-up.
+  if (!(await until(() => sent.length === 1))) throw new Error(`the wake never reached main: ${JSON.stringify(sent)}`);
+  if (!sent[0].m.includes("FIRSTMATE WATCHER WAKE: signal: omp-autostart done")) throw new Error(`unexpected wake: ${sent[0].m}`);
+  if (sent[0].o?.deliverAs !== "followUp") throw new Error("the wake must be an ordinary follow-up");
+  await handlers.get("before_agent_start")({ type: "before_agent_start", prompt: sent[0].m }, {});
+  await handlers.get("session_shutdown")({}, {});
+} else if (scenario === "idle") {
+  await start();
+  await settle();
+  expectRows("", "an idle restart started the lock script or the watcher");
+  if (existsSync(lockFile)) throw new Error("an idle restart took the lock");
+  // The first-turn path is unchanged: main takes the lock, then its one call arms.
+  writeFileSync(lockFile, `${process.pid}\n`);
+  const first = (await tool.execute()).content[0].text;
+  if (!/^watcher: started omp extension arm child 1;/.test(first)) throw new Error(`first-turn arm did not start: ${first}`);
+  await handlers.get("session_shutdown")({}, {});
+} else if (scenario === "held" || scenario === "unverifiable" || scenario === "afk" || scenario === "refused") {
+  const before = existsSync(lockFile) ? readFileSync(lockFile, "utf8") : "";
+  await start();
+  await settle();
+  expectRows(scenario === "refused" ? "lock-run" : "", `${scenario} must not autostart a watcher`);
+  if ((existsSync(lockFile) ? readFileSync(lockFile, "utf8") : "") !== before) throw new Error(`${scenario} changed the lock`);
+} else if (scenario === "later") {
+  await start();
+  await settle();
+  expectRows("", "an idle first start autostarted");
+  writeFileSync(`${home}/state/worker.meta`, "");
+  await start();
+  await settle();
+  expectRows("", "a reconnect's session_start autostarted");
+  await handlers.get("session_shutdown")({}, {});
+  await start();
+  await settle();
+  expectRows("", "a replacement session's session_start autostarted");
+  if (existsSync(lockFile)) throw new Error("a later session_start took the lock");
+} else {
+  throw new Error(`unknown scenario ${scenario}`);
+}
+process.exit(0);
+EOF
+)
+  status=$?
+  [ -z "$other" ] || kill "$other" 2>/dev/null || true
+  expect_code 0 "$status" "omp watch autostart ($scenario, $variant): $out"
+  [ -z "$out" ] || fail "omp watch autostart ($scenario, $variant) printed output: $out"
+}
+
+test_watch_extension_autostarts_when_workers_run() {
+  run_autostart_scenario fresh fake
+  run_autostart_scenario stale fake
+  pass ".omp watch extension: a new process with a recorded worker takes the lock and arms at session_start, and its wake reaches main with no captain message"
+}
+
+test_watch_extension_autostart_takes_the_real_lock_as_this_process() {
+  run_autostart_scenario fresh real
+  run_autostart_scenario stale real
+  pass ".omp watch extension: the real bin/fm-lock.sh, run as the process's child, records the omp process as owner and leaves startup incomplete"
+}
+
+test_watch_extension_autostart_stands_down_when_unsafe_or_idle() {
+  local scenario
+  for scenario in idle held unverifiable afk refused later; do
+    run_autostart_scenario "$scenario" fake
+  done
+  pass ".omp watch extension: no worker, a live or unreadable lock holder, an away daemon, a refused lock, or a later session_start leaves the first-turn path alone"
+}
+
 test_detection_anchored_name_and_marker_precedence
 test_lock_identity_and_liveness_classification
 test_bun_package_omp_identity_unit_shapes
@@ -1758,6 +1938,9 @@ test_watch_extension_delivers_through_orca_chat broken
 test_watch_extension_delivers_through_orca_chat terminal
 test_watch_extension_delivers_hidden_paseo_wakes
 test_watch_extension_survives_subagent_session
+test_watch_extension_autostarts_when_workers_run
+test_watch_extension_autostart_takes_the_real_lock_as_this_process
+test_watch_extension_autostart_stands_down_when_unsafe_or_idle
 test_watch_extension_runs_the_supervision_host
 test_watch_extension_runs_the_supervision_host quiet
 test_watch_extension_keeps_the_arm_without_the_file_or_with_off

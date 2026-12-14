@@ -80,6 +80,59 @@ TS
   [ "$(sed -n 1p "$HOME_DIR/state/.lock")" = "$(cat "$LAB/omp.pid" 2>/dev/null)" ] \
     || { printf 'not ok - omp %s (%s) acquired the session lock for pid %s, not the omp process %s\n' "$OMP_VERSION" "$INSTALL" "$(sed -n 1p "$HOME_DIR/state/.lock")" "$(cat "$LAB/omp.pid" 2>/dev/null)" >&2; exit 1; }
   printf 'ok - omp %s (%s): detected as omp and acquired the session lock with no model tokens\n' "$OMP_VERSION" "$INSTALL"
+  # Process-start autostart: the same prompt-less omp loads the tracked watch
+  # extension against a lab home that records one worker. At its first
+  # session_start the extension must take the lock as the omp process and start
+  # the watcher with no model turn (docs/watcher-continuity.md "omp process
+  # start"); a stub arm stands in for the real watcher.
+  AUTO="$LAB/autostart"
+  mkdir -p "$AUTO/root/.omp/extensions" "$AUTO/root/.pi/extensions/lib" "$AUTO/root/bin" "$AUTO/home/state"
+  cp "$ROOT/.omp/extensions/fm-primary-omp-watch.ts" "$AUTO/root/.omp/extensions/"
+  cp "$ROOT/.pi/extensions/lib/fm-operational-input.ts" "$ROOT/.pi/extensions/lib/fm-orca-chat-send.ts" "$AUTO/root/.pi/extensions/lib/"
+  for f in "$ROOT"/bin/*; do
+    [ "${f##*/}" = fm-watch-arm.sh ] || ln -s "$f" "$AUTO/root/bin/${f##*/}"
+  done
+  cat > "$AUTO/root/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'arm-run\n' >> "${FM_ARM_LOG:?}"
+printf 'watcher: started pid=%s (beacon 0s)\n' "$$"
+exec sleep 20
+SH
+  chmod +x "$AUTO/root/bin/fm-watch-arm.sh"
+  : > "$AUTO/home/state/worker.meta"
+  cat > "$AUTO/pid.ts" <<TS
+import { writeFileSync } from "node:fs";
+export default function () {
+  writeFileSync("$AUTO/omp.pid", String(process.pid));
+}
+TS
+  mkfifo "$AUTO/rpc.in"
+  (cd "$AUTO" && env -u CLAUDE_PID -u CLAUDE_CODE_SESSION_ID FM_HOME="$AUTO/home" FM_ROOT_OVERRIDE="$AUTO/root" FM_ARM_LOG="$AUTO/arm.log" \
+    omp --mode rpc --no-session --cwd "$AUTO" -e "$AUTO/pid.ts" -e "$AUTO/root/.omp/extensions/fm-primary-omp-watch.ts" \
+    < "$AUTO/rpc.in" > "$AUTO/rpc.log" 2> "$AUTO/rpc.err") &
+  AUTO_PID=$!
+  exec 3> "$AUTO/rpc.in"
+  i=0
+  while [ "$i" -lt 240 ] && ! grep -q '^arm-run$' "$AUTO/arm.log" 2>/dev/null; do
+    sleep 0.5
+    i=$((i + 1))
+  done
+  autostart_lock=$(sed -n 1p "$AUTO/home/state/.lock" 2>/dev/null)
+  exec 3>&-
+  i=0
+  while [ "$i" -lt 20 ] && kill -0 "$AUTO_PID" 2>/dev/null; do
+    sleep 0.5
+    i=$((i + 1))
+  done
+  ! kill -0 "$AUTO_PID" 2>/dev/null || kill -TERM "$AUTO_PID" 2>/dev/null || true
+  wait "$AUTO_PID" 2>/dev/null || true
+  grep -q '^arm-run$' "$AUTO/arm.log" 2>/dev/null \
+    || { printf 'not ok - omp %s (%s) never started the watcher at its first session_start: %s\n' "$OMP_VERSION" "$INSTALL" "$(tail -3 "$AUTO/rpc.err")" >&2; exit 1; }
+  [ -n "$autostart_lock" ] && [ "$autostart_lock" = "$(cat "$AUTO/omp.pid" 2>/dev/null)" ] \
+    || { printf 'not ok - omp %s (%s) autostarted with lock owner %s, not the omp process %s\n' "$OMP_VERSION" "$INSTALL" "$autostart_lock" "$(cat "$AUTO/omp.pid" 2>/dev/null)" >&2; exit 1; }
+  [ ! -e "$AUTO/home/state/.session-start-complete" ] \
+    || { printf 'not ok - omp %s (%s) recorded a completed startup from the process-start autostart\n' "$OMP_VERSION" "$INSTALL" >&2; exit 1; }
+  printf 'ok - omp %s (%s): a recorded worker made the first session_start take the lock as the omp process and start the watcher with no prompt\n' "$OMP_VERSION" "$INSTALL"
   exit 0
 fi
 
