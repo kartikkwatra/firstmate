@@ -956,6 +956,36 @@ Deterministic entry point:
 tests/fm-host-mirror.test.sh
 ```
 
+### omp dialog mirror writer, 2026-12-14
+
+This supports [The dialog mirror](../supervision-host.md#the-dialog-mirror) for omp: `.omp/extensions/fm-primary-omp-mirror.ts` records the captain's prompt from omp's `input` event and main's reply from `session_stop`, so omp is a verified writer.
+It was measured on Linux 6.18.34-1-lts x86_64 with omp 19.6.0 and `anthropic/claude-haiku-4-5`, in a disposable lab primary whose lock was held by the omp process and which loaded only the mirror extension (`--no-extensions -e`).
+The RPC path (`omp --mode rpc` with `PASEO_AGENT_ID`, the path Paseo uses) was measured by the live guard:
+
+```text
+$ FM_HOST_MIRROR_LIVE_E2E=1 FM_HOST_MIRROR_LIVE_HARNESSES=omp bash tests/fm-host-mirror-live-e2e.test.sh
+ok - omp omp/19.6.0 (rpc, Paseo path): the captain prompt and main reply were mirrored; a Paseo agent-message turn and a hidden run-starting turn were not mirrored as the captain
+absent - tmux is not installed, so the omp interactive path was not checked
+ok - host mirror live: 1 harness(es) proved their writers; absent: omp-tmux
+```
+
+That host had no tmux, so the guard's private-tmux interactive path did not run there.
+The interactive composer was instead driven once through a pseudo-terminal with the same extension and model: the composer prompt raised `input` with `source: "interactive"` and the settled turn raised `session_stop`, and the mirror held the captain's prompt and main's reply (`mirror-ok`).
+Refresh the tmux path with `FM_HOST_MIRROR_LIVE_E2E=1 FM_HOST_MIRROR_LIVE_HARNESSES=omp tests/fm-host-mirror-live-e2e.test.sh` on a host with tmux.
+
+The payload fields:
+
+| Primary | Captain text | Main text |
+| --- | --- | --- |
+| omp | `input` `.text` (`source` `rpc` or `interactive`) | `session_stop` `.last_assistant_message` text blocks |
+
+Deterministic entry points:
+
+```sh
+tests/fm-host-mirror.test.sh
+tests/fm-omp-harness.test.sh
+```
+
 ### Attended posture
 
 This supports [Postures](../supervision-host.md#postures) and [Captain outcomes](../supervision-host.md#captain-outcomes): on a Claude primary the attended engine keeps routine outcomes off main, a captain outcome reaches main once and waits in the drain until acknowledged, a fresh captain outcome is never hidden behind a routine backlog, and the first drain after a return does not replay the away window.

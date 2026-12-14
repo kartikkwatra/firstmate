@@ -409,6 +409,28 @@ test_literal_paths_in_rendered_snippets() {
 test_literal_paths_in_rendered_snippets
 test_supervision_host_protocol_on_a_claude_home_unless_off
 test_supervision_host_protocol_on_every_arm_owner
+# omp has a verified dialog mirror, so its host protocol carries the attended
+# rows Claude and Cursor have; OpenCode still reaches main for every attended wake.
+test_omp_host_protocol_has_the_attended_rows() {
+  local home config body
+  home="$TMP_ROOT/host-omp-attended-home"
+  config="$TMP_ROOT/host-omp-attended-config"
+  mkdir -p "$home/state" "$config"
+  : > "$config/supervision-host"
+  body=$(FM_HOME="$home" FM_CONFIG_OVERRIDE="$config" "$RENDER" --harness omp | sed -n '/^Supervision host: on for this home/,$p')
+  assert_contains "$body" "a headless supervision session takes the wakes the supervision branch may take and never wakes you for a routine outcome" \
+    "omp: the attended row must say the supervision session takes eligible wakes"
+  # shellcheck disable=SC2016 # literal backticks in the expected protocol text
+  assert_contains "$body" 'run `bin/fm-wake-drain.sh`, process each entry of its `BRANCH OUTCOMES` section' \
+    "omp: the protocol must tell main how to take a branch-outcome hand-back"
+  assert_contains "$body" "Routine outcomes never wake you" "omp: the protocol must say routine outcomes never wake main"
+  assert_not_contains "$body" "no verified dialog mirror feeds a supervision session" "omp: the pass-through attended row must be gone"
+  body=$(FM_HOME="$home" FM_CONFIG_OVERRIDE="$config" "$RENDER" --harness opencode | sed -n '/^Supervision host: on for this home/,$p')
+  assert_contains "$body" "no verified dialog mirror feeds a supervision session" "opencode: the attended pass-through row must remain"
+  assert_not_contains "$body" "Routine outcomes never wake you" "opencode: it must not carry the attended routine-outcome row"
+  pass "renderer: an omp host home gets the attended and branch-outcome rows, while OpenCode keeps the pass-through row"
+}
+
 test_selected_harness_block_only
 test_unknown_fallback
 test_conditional_stanzas
@@ -421,3 +443,4 @@ test_pi_signed_preserves_identity_with_pi_supervision_protocol
 test_grok_is_background_notify
 test_grok_command_sources_effective_config
 test_pi_snippet_uses_effective_extension_path
+test_omp_host_protocol_has_the_attended_rows

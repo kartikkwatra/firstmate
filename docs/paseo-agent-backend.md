@@ -167,6 +167,14 @@ Two races remain.
 A wake sent at idle in the same instant a prompt starts can still join that run.
 The turn-end guard's continuation, which runs only when supervision is off, continues the same run by design, so a reply before it can still fold.
 
+### Supervision host and dialog mirror
+
+A Paseo-hosted primary runs the [supervision host](supervision-host.md) like any omp primary: the watch extension starts it in the arm's place when `config/supervision-host` exists, and hands its closes to the idle primary as the hidden wakes above.
+The attended posture needs the dialog mirror, which `.omp/extensions/fm-primary-omp-mirror.ts` writes from omp's `input` and `session_stop` events ([The dialog mirror](supervision-host.md#the-dialog-mirror) owns the contract).
+Paseo delivers other agents' messages, agent notifications, change-request updates, and schedule fires through the same `input` event, each marked by a trailing `<paseo-message kind="..." message-id="..." length="N"/>`.
+Only unmarked text and `kind="user-message"` bodies are mirrored as the captain's words; every other kind, and any marker the extension cannot parse whole, is dropped.
+The hidden wakes above are programmatic messages that never raise `input`, so they are not mirrored either.
+
 ### Idle runtime cleanup
 
 Paseo's daemon closes an agent runtime that stays idle for 60 minutes unless its provider vetoes, and this cleanup is on by default.
