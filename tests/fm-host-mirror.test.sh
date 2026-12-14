@@ -21,6 +21,8 @@ TMP_ROOT=$(fm_test_tmproot fm-host-mirror)
 FAKEBIN=$(fm_fakebin "$TMP_ROOT/fakebin")
 ln -s /bin/bash "$FAKEBIN/claude"
 FAKE_CLAUDE="$FAKEBIN/claude"
+ln -s /bin/bash "$FAKEBIN/omp"
+FAKE_OMP="$FAKEBIN/omp"
 trap fm_test_cleanup EXIT
 unset FM_ROOT_OVERRIDE FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE CLAUDE_PROJECT_DIR CURSOR_PROJECT_DIR
 
@@ -45,6 +47,13 @@ make_home() {  # <name> [1 (empty config/supervision-host) | 0 (none) | off (con
 # runs under the fake harness whose pid it records as the session lock.
 as_session() {  # <home> <script>
   FM_HOME="$1" PRIMARY_ROOT="$PRIMARY_ROOT" MIRROR="$MIRROR" "$FAKE_CLAUDE" -c \
+    'printf "%s\n" "$$" > "$FM_HOME/state/.lock"; '"$2"
+}
+
+# The same as an omp primary: the omp extension's writer is a child of the omp
+# process, which holds the lock, and sends {hook_event_name,text,id} on stdin.
+as_omp_session() {  # <home> <script>
+  FM_HOME="$1" PRIMARY_ROOT="$PRIMARY_ROOT" MIRROR="$MIRROR" "$FAKE_OMP" -c \
     'printf "%s\n" "$$" > "$FM_HOME/state/.lock"; '"$2"
 }
 
@@ -501,6 +510,69 @@ test_recreated_mirror_continues_past_both_cursors() {
 
 # The host runs the attended posture only beside a primary whose writers were
 # proven to record the session's dialog from its first captain prompt.
+# omp's extension sends its own event names; the writer maps `input` to the
+# captain and `session_stop` to main, and applies every shared exclusion.
+test_omp_input_and_session_stop_are_mirrored() {
+  local home
+  home=$(make_home omp-dialog)
+  as_omp_session "$home" '
+    omp_say() {  # <input|session_stop> <text> [<id>]
+      jq -cn --arg e "$1" --arg t "$2" --arg id "${3:-}" "{hook_event_name: \$e, text: \$t, id: \$id}" \
+        | FM_ROOT_OVERRIDE="$PRIMARY_ROOT" "$MIRROR" hook omp
+    }
+    omp_say input "hello  " m1
+    omp_say input "hello  " m1
+    omp_say session_stop "$(printf "answer\n\n  indented\n\n")" s1:t1
+    omp_say input "$(printf "\342\201\243FIRSTMATE_OP: v1 watcher: signal: demo.status")" w1
+    omp_say input "" e1
+    omp_say tool_call "not dialog" x1
+  ' || fail "an omp writer failed"
+  assert_equals "captain|hello
+main|answer
+
+  indented" "$(entries "$home")" \
+    "omp input must be the captain, session_stop must be main, ids must deduplicate, and operational, empty, and other-event payloads must be dropped"
+  assert_equals "m1
+s1:t1" "$(jq -r .id "$home/state/.host-mirror.jsonl")" "the omp writer's ids must be kept"
+  pass "mirror: omp input and session_stop are the captain's prompt and main's reply, deduplicated, with operational and other-event payloads dropped"
+}
+
+test_omp_writer_respects_home_gate_and_lock() {
+  local home off other
+  home=$(make_home omp-nofile 0)
+  as_omp_session "$home" 'printf "%s" "{\"hook_event_name\":\"input\",\"text\":\"hi\"}" | FM_ROOT_OVERRIDE="$PRIMARY_ROOT" "$MIRROR" hook omp' || fail "writer failed"
+  assert_absent "$home/state/.host-mirror.jsonl" "an omp home without config/supervision-host must mirror nothing"
+  off=$(make_home omp-off off)
+  : > "$off/config/supervision-host"
+  : > "$off/config/supervision-host-off"
+  as_omp_session "$off" 'printf "%s" "{\"hook_event_name\":\"input\",\"text\":\"hi\"}" | FM_ROOT_OVERRIDE="$PRIMARY_ROOT" "$MIRROR" hook omp' || fail "writer failed"
+  assert_absent "$off/state/.host-mirror.jsonl" "an opted-out omp home must mirror nothing"
+  other=$(make_home omp-unowned)
+  sleep 30 &
+  printf '%s\n' "$!" > "$other/state/.lock"
+  printf '%s' '{"hook_event_name":"input","text":"not the owner"}' \
+    | FM_HOME="$other" FM_ROOT_OVERRIDE="$PRIMARY_ROOT" "$FAKE_OMP" -c '"$0" hook omp' "$MIRROR"
+  kill "$(cat "$other/state/.lock")" 2>/dev/null || true
+  assert_absent "$other/state/.host-mirror.jsonl" "an omp session without the fleet lock must mirror nothing"
+  pass "mirror: the omp writer is inert without config/supervision-host, with the off file, and without the fleet lock"
+}
+
+test_omp_dialog_never_enters_process_arguments() {
+  local home
+  home=$(make_home omp-argv)
+  PATH="$JQ_SHIM:$PATH" as_omp_session "$home" '
+    printf "%s" "{\"hook_event_name\":\"input\",\"id\":\"m1\",\"text\":\"omp-captain-secret-4b2d\"}" \
+      | FM_ROOT_OVERRIDE="$PRIMARY_ROOT" "$MIRROR" hook omp
+    printf "%s" "{\"hook_event_name\":\"session_stop\",\"id\":\"s:t\",\"text\":\"omp-main-secret-8e0a\"}" \
+      | FM_ROOT_OVERRIDE="$PRIMARY_ROOT" "$MIRROR" hook omp
+  ' || fail "an omp writer failed"
+  assert_equals "captain|omp-captain-secret-4b2d
+main|omp-main-secret-8e0a" "$(entries "$home")" "both omp entries must be recorded"
+  [ -s "$home/jq-argv.log" ] || fail "the writers must have run through the recording jq"
+  ! grep -q 'secret' "$home/jq-argv.log" || fail "omp dialog text must never appear in a jq argument list"
+  pass "mirror: omp captain prompts and main replies reach the mirror without entering a process argument list"
+}
+
 test_only_proven_writers_are_verified() {
   local harness
   for harness in claude cursor; do
@@ -517,6 +589,9 @@ test_only_proven_writers_are_verified() {
 
 test_every_harness_registration_writes_the_mirror
 test_writers_are_inert_on_a_home_that_opted_out
+test_omp_input_and_session_stop_are_mirrored
+test_omp_writer_respects_home_gate_and_lock
+test_omp_dialog_never_enters_process_arguments
 test_only_proven_writers_are_verified
 test_home_that_opted_out_is_untouched
 test_home_without_the_file_mirrors_only_claude

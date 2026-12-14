@@ -642,7 +642,7 @@ test_ownership_proof_is_omp_keyed() {
 install_omp_extension_fixture() {  # <repo>
   local repo=$1
   mkdir -p "$repo/.omp/extensions" "$repo/.pi/extensions/lib" "$repo/bin" "$repo/node_modules/typebox"
-  cp "$ROOT/.omp/extensions/fm-primary-turnend-guard.ts" "$ROOT/.omp/extensions/fm-primary-omp-watch.ts" "$repo/.omp/extensions/"
+  cp "$ROOT/.omp/extensions/fm-primary-turnend-guard.ts" "$ROOT/.omp/extensions/fm-primary-omp-watch.ts" "$ROOT/.omp/extensions/fm-primary-omp-mirror.ts" "$repo/.omp/extensions/"
   cp "$ROOT/.pi/extensions/lib/fm-operational-input.ts" "$ROOT/.pi/extensions/lib/fm-orca-chat-send.ts" "$ROOT/.pi/extensions/lib/fm-sessionstart-supervisor.mjs" "$repo/.pi/extensions/lib/"
   cp "$ROOT/bin/fm-operational-input.sh" "$ROOT/bin/fm-supervision-engine-lib.sh" "$repo/bin/"
   chmod +x "$repo/bin/fm-operational-input.sh"
@@ -1488,6 +1488,254 @@ EOF
   pass ".omp watch extension: every wake omp merged into one message is consumed, and a message without a wake's full text consumes nothing"
 }
 
+# The mirror extension's stub writer records each stdin payload, one JSON line
+# per call, after a short delay so an out-of-order queue would show.
+install_mirror_writer_stub() {  # <repo>
+  cat > "$1/bin/fm-host-mirror.sh" <<'SH'
+#!/usr/bin/env bash
+[ "$1 $2" = "hook omp" ] || exit 64
+sleep 0.15
+{ cat; printf '\n'; } >> "${FM_MIRROR_LOG:?}"
+SH
+  chmod +x "$1/bin/fm-host-mirror.sh"
+}
+
+# Drive the mirror extension over a fake omp API. $1 names the scenario the
+# node body below runs; the body gets `bind`, `say`, `rows`, and `sleep`.
+run_mirror_scenario() {  # <name> <paseo|terminal> <lock-wait-ms>
+  local name=$1 host=$2 repo home log
+  repo="$TMP_ROOT/mirror-$name/repo"; home="$TMP_ROOT/mirror-$name/home"; log="$TMP_ROOT/mirror-$name/mirror.log"
+  install_omp_extension_fixture "$repo"
+  install_mirror_writer_stub "$repo"
+  mkdir -p "$home/state"
+  : > "$log"
+  local env_paseo=()
+  [ "$host" = paseo ] && env_paseo=(PASEO_AGENT_ID=00000000-0000-4000-8000-0000000000b1 PASEO_ARGV_MODE=rpc-ui)
+  env "${env_paseo[@]}" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_MIRROR_LOG="$log" FM_OMP_MIRROR_LOCK_WAIT_MS="${3:-5000}" \
+    EXT="$repo/.omp/extensions/fm-primary-omp-mirror.ts" MIRROR_LOG="$log" node --input-type=module 2>&1
+}
+
+mirror_prelude() { cat <<'EOF'
+import { pathToFileURL } from "node:url";
+import { writeFileSync, readFileSync } from "node:fs";
+if (process.env.PASEO_ARGV_MODE) process.argv.push("--mode", process.env.PASEO_ARGV_MODE);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const own = () => writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const rows = () => readFileSync(process.env.MIRROR_LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const handlers = new Map();
+const mod = await import(pathToFileURL(process.env.EXT).href);
+mod.default({ on(e, h) { handlers.set(e, h); } });
+const main = { agent: { kind: "main" } };
+const input = (text, ctx = main, source = "rpc") => handlers.get("input")({ type: "input", text, source }, ctx);
+const stop = (message, ctx = main, extra = {}) => handlers.get("session_stop")({ type: "session_stop", session_id: "S", turn_id: "T1", last_assistant_message: message, ...extra }, ctx);
+const marker = (kind, id, body, extra = "") => `${body}\n\n<paseo-message kind="${kind}" message-id="${id}"${extra} length="${body.length}"/>`;
+EOF
+}
+
+test_mirror_extension_on_paseo_records_only_the_captain() {
+  local out status
+  out=$({ mirror_prelude; cat <<'EOF'
+own();
+const sub = { agent: { kind: "sub" } };
+const unmarked = await input("plain captain text");
+if (unmarked !== undefined) throw new Error(`input must return nothing: ${JSON.stringify(unmarked)}`);
+await input(marker("user-message", "u1", "marked captain"));
+await input(marker("agent-message", "a1", "from another agent", ' source-agent-id="x"'));
+await input(marker("agent-notification", "n1", "agent finished", ' source-agent-id="x" event="finished"'));
+await input(marker("change-request-update", "c1", "pr updated", ' source-url="https://example.invalid/pr/1"'));
+await input(marker("schedule", "z1", "scheduled fire"));
+await input("text with a <paseo-message kind=\"agent-message\" broken marker");
+await input("tail\n\n<paseo-message kind=\"user-message\" message-id=\"b1\" length=\"999\"/>");
+await input(`${marker("agent-message", "a2", "peer")}\n\n${marker("user-message", "u2", "second captain")}`);
+await input("typed from the composer", main, "interactive");
+await input("extension-sourced text", main, "extension");
+await input("sub-agent text", sub);
+const result = await stop({ role: "assistant", content: [
+  { type: "thinking", thinking: "private" },
+  { type: "text", text: "first part" },
+  { type: "toolCall", name: "bash" },
+  { type: "text", text: "second part" },
+] });
+if (result !== undefined) throw new Error(`session_stop must return nothing: ${JSON.stringify(result)}`);
+await stop({ role: "assistant", content: [{ type: "text", text: "sub reply" }] }, sub);
+await stop({ role: "assistant", content: [{ type: "thinking", thinking: "only thinking" }] });
+await sleep(1800);
+const got = rows().map((r) => `${r.hook_event_name}|${r.id}|${r.text}`);
+const want = [
+  "input||plain captain text",
+  "input|u1|marked captain",
+  "input|u2|second captain",
+  "input||typed from the composer",
+  "session_stop|S:T1|first part\nsecond part",
+];
+if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`mirrored entries differ:\n${JSON.stringify(got)}\n${JSON.stringify(want)}`);
+process.exit(0);
+EOF
+  } | run_mirror_scenario paseo paseo)
+  status=$?
+  expect_code 0 "$status" "omp mirror extension on Paseo: $out"
+  [ -z "$out" ] || fail "omp mirror extension test printed output: $out"
+  pass ".omp mirror extension: on Paseo only unmarked and user-message prompts reach the mirror, with the reply's text blocks, in order, and nothing is returned"
+}
+
+test_mirror_extension_on_a_terminal_records_text_verbatim() {
+  local out status
+  out=$({ mirror_prelude; cat <<'EOF'
+own();
+const text = marker("agent-message", "a1", "looks like a marker");
+await input(text, main, "interactive");
+await stop("plain string reply");
+await sleep(800);
+const got = rows();
+if (got.length !== 2 || got[0].text !== text || got[0].id !== "" || got[1].text !== "plain string reply") {
+  throw new Error(`a terminal omp must record text verbatim: ${JSON.stringify(got)}`);
+}
+process.exit(0);
+EOF
+  } | run_mirror_scenario terminal terminal)
+  status=$?
+  expect_code 0 "$status" "omp mirror extension in a terminal: $out"
+  [ -z "$out" ] || fail "omp mirror extension terminal test printed output: $out"
+  pass ".omp mirror extension: a terminal omp records marker-looking text verbatim"
+}
+
+test_mirror_extension_waits_for_the_lock_then_lands_in_order_or_drops() {
+  local out status
+  out=$({ mirror_prelude; cat <<'EOF'
+// Raised before this process owns the lock: held, then landed in order.
+await input("first before lock");
+await stop("reply before lock");
+await input("second before lock");
+await sleep(600);
+if (rows().length !== 0) throw new Error(`an entry was written before the lock was owned: ${JSON.stringify(rows())}`);
+own();
+await sleep(1800);
+const got = rows().map((r) => r.text);
+const want = ["first before lock", "reply before lock", "second before lock"];
+if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`held entries must land once, in order: ${JSON.stringify(got)}`);
+process.exit(0);
+EOF
+  } | run_mirror_scenario lock terminal 8000)
+  status=$?
+  expect_code 0 "$status" "omp mirror extension lock wait: $out"
+  [ -z "$out" ] || fail "omp mirror lock-wait test printed output: $out"
+  out=$({ mirror_prelude; cat <<'EOF'
+// Never owned within the bound: dropped, and a later owned entry still lands.
+await input("lost to the bound");
+await sleep(1500);
+own();
+await input("kept after ownership");
+await sleep(1000);
+const got = rows().map((r) => r.text);
+if (JSON.stringify(got) !== JSON.stringify(["kept after ownership"])) throw new Error(`the bounded wait must drop only the stale entry: ${JSON.stringify(got)}`);
+process.exit(0);
+EOF
+  } | run_mirror_scenario lock-bound terminal 700)
+  status=$?
+  expect_code 0 "$status" "omp mirror extension lock bound: $out"
+  [ -z "$out" ] || fail "omp mirror lock-bound test printed output: $out"
+  pass ".omp mirror extension: entries raised before lock ownership land once, in order, after it, and are dropped after the bound"
+}
+
+test_mirror_extension_is_inert_for_a_task_worker() {
+  local repo home log out status
+  repo="$TMP_ROOT/mirror-task/repo"; home="$TMP_ROOT/mirror-task/home"; log="$TMP_ROOT/mirror-task/mirror.log"
+  install_omp_extension_fixture "$repo"
+  install_mirror_writer_stub "$repo"
+  mkdir -p "$home/state"; : > "$log"
+  out=$(FM_TASK_ID=some-task FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_MIRROR_LOG="$log" \
+    EXT="$repo/.omp/extensions/fm-primary-omp-mirror.ts" node --input-type=module 2>&1 <<'EOF'
+import { pathToFileURL } from "node:url";
+import { writeFileSync, readFileSync } from "node:fs";
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const handlers = new Map();
+const mod = await import(pathToFileURL(process.env.EXT).href);
+mod.default({ on(e, h) { handlers.set(e, h); } });
+if (handlers.size !== 0) throw new Error(`a task worker must register no handler: ${[...handlers.keys()]}`);
+process.exit(0);
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "omp mirror extension in a task worker: $out"
+  [ -z "$out" ] || fail "omp mirror task test printed output: $out"
+  [ ! -s "$log" ] || fail "a task worker wrote the mirror"
+  pass ".omp mirror extension: a task worker (FM_TASK_ID) registers nothing"
+}
+
+# Host mode and Paseo together: a branch-outcome close from the supervision
+# host reaches an idle Paseo-hosted main as one hidden message that starts its own run.
+test_watch_extension_delivers_a_host_branch_outcome_as_a_hidden_wake() {
+  local repo home log out status
+  repo="$TMP_ROOT/watch-host-paseo/repo"; home="$TMP_ROOT/watch-host-paseo/home"; log="$TMP_ROOT/watch-host-paseo/arm.log"
+  install_omp_extension_fixture "$repo"
+  mkdir -p "$home/state" "$home/config"
+  : > "$home/config/supervision-host"
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+if [ "${1:-}" = --handling-delivered ]; then exit 0; fi
+printf 'plain-arm=%s\n' "$$" >> "${FM_ARM_LOG:?}"
+exit 1
+SH
+  cat > "$repo/bin/fm-supervision-host.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'host=%s\n' "$$" >> "${FM_ARM_LOG:?}"
+if [ "$(grep -c '^host=' "$FM_ARM_LOG")" -eq 1 ]; then
+  printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+  sleep 3
+  printf 'signal: omp-host done\nsupervision-host: branch-outcome: 1 captain outcome recorded; drain BRANCH OUTCOMES\n'
+  exit 0
+fi
+printf 'watcher: started pid=%s (beacon fresh) recovery-generation=gen-2\n' "$$"
+sleep 30
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh" "$repo/bin/fm-supervision-host.sh"
+  out=$(PASEO_AGENT_ID=00000000-0000-4000-8000-0000000000c1 FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$log" \
+    FM_OMP_ARM_READY_TIMEOUT_MS=3000 FM_WATCH_REARM_RETRY_LIMIT=1 FM_WATCH_REARM_RETRY_BASE_MS=5 FM_WATCH_REARM_RETRY_MAX_MS=10 \
+    EXT="$repo/.omp/extensions/fm-primary-omp-watch.ts" node --input-type=module 2>&1 <<'EOF'
+import { pathToFileURL } from "node:url";
+import { writeFileSync } from "node:fs";
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+process.argv.push("--mode", "rpc-ui");
+const handlers = new Map(); let tool = null; const hidden = []; const visible = [];
+const pi = {
+  on(e, h) { handlers.set(e, h); },
+  registerCommand() {},
+  registerTool(t) { tool = t; },
+  sendUserMessage(m, o) { visible.push({ m, o }); return undefined; },
+  sendMessage(m, o) { hidden.push({ m, o }); return undefined; },
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let idle = false;
+const ctx = { isIdle: () => idle };
+const mod = await import(pathToFileURL(process.env.EXT).href);
+mod.default(pi);
+await handlers.get("session_start")({ type: "session_start" }, ctx);
+await handlers.get("agent_start")({ type: "agent_start" }, ctx);
+await tool.execute();
+await sleep(5000);
+if (hidden.length !== 0 || visible.length !== 0) throw new Error(`a host close reached a streaming main: ${JSON.stringify({ hidden, visible })}`);
+idle = true;
+await handlers.get("agent_end")({ type: "agent_end" }, ctx);
+await sleep(800);
+if (visible.length !== 0) throw new Error(`a Paseo-hosted host close must not be a visible follow-up: ${JSON.stringify(visible)}`);
+if (hidden.length !== 1) throw new Error(`expected one hidden message, saw ${hidden.length}: ${JSON.stringify(hidden)}`);
+const wake = hidden[0];
+if (wake.m.customType !== "firstmate-watcher-wake" || wake.m.display !== false) throw new Error(`lost the hidden shape: ${JSON.stringify(wake.m)}`);
+if (wake.o?.deliverAs !== "followUp" || wake.o?.triggerTurn !== true) throw new Error(`the close must start its own run: ${JSON.stringify(wake.o)}`);
+for (const needle of ["signal: omp-host done", "supervision-host: branch-outcome: 1 captain outcome recorded"]) {
+  if (!wake.m.content.includes(needle)) throw new Error(`the hidden wake lacks '${needle}': ${wake.m.content}`);
+}
+await handlers.get("message_start")({ type: "message_start", message: { role: "custom", customType: "firstmate-watcher-wake", content: wake.m.content } }, ctx);
+await handlers.get("session_shutdown")({}, {});
+process.exit(0);
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "omp watch extension host + Paseo: $out"
+  [ -z "$out" ] || fail "omp host + Paseo test printed output: $out"
+  pass ".omp watch extension: a supervision-host branch-outcome close reaches an idle Paseo-hosted main as one hidden run-starting message"
+}
+
 test_detection_anchored_name_and_marker_precedence
 test_lock_identity_and_liveness_classification
 test_bun_package_omp_identity_unit_shapes
@@ -1516,3 +1764,8 @@ test_watch_extension_keeps_the_arm_without_the_file_or_with_off
 test_watch_extension_replays_a_host_only_boundary_across_replacement
 test_watch_extension_delivers_a_split_host_close_whole
 test_watch_extension_consumes_wakes_merged_into_one_message
+test_mirror_extension_on_paseo_records_only_the_captain
+test_mirror_extension_on_a_terminal_records_text_verbatim
+test_mirror_extension_waits_for_the_lock_then_lands_in_order_or_drops
+test_mirror_extension_is_inert_for_a_task_worker
+test_watch_extension_delivers_a_host_branch_outcome_as_a_hidden_wake

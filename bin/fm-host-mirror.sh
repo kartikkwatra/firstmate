@@ -9,9 +9,12 @@
 # mirror file, its cursor, its lock, the feed, and the verified-writer list.
 #
 # WRITERS. Code-owned turn surfaces append here, never the model: Claude
-# through its prompt-submit and Stop hooks, and Cursor through its
-# beforeSubmitPrompt and afterAgentResponse hooks. Codex, Grok, OpenCode, and
-# omp have no writer (docs/supervision-host.md "The dialog mirror"). A writer
+# through its prompt-submit and Stop hooks, Cursor through its
+# beforeSubmitPrompt and afterAgentResponse hooks, and omp through its `input`
+# and `session_stop` extension events (.omp/extensions/fm-primary-omp-mirror.ts,
+# which sends {"hook_event_name","text","id"} on stdin and has already dropped
+# the Paseo-marked prompts that are not the captain's). Codex, Grok, and
+# OpenCode have no writer (docs/supervision-host.md "The dialog mirror"). A writer
 # appends captain text (the submitted prompt) and MAIN text (the turn's final
 # assistant message), never tool traffic, as said, with only the whitespace at
 # the very end of the message trimmed. A prompt the shared operational-input
@@ -246,7 +249,7 @@ case "$1" in
       fm_hook_payload_is_foreign_host "$PAYLOAD" && exit 0
     fi
     # One line per field: event, tag, id; the text follows as the remainder.
-    PARSED=$(printf '%s' "$PAYLOAD" | jq -r '
+    PARSED=$(printf '%s' "$PAYLOAD" | jq -r --arg harness "$2" '
       if type != "object" then empty else
         ((.hook_event_name // "") | tostring) as $event
         | if ($event == "UserPromptSubmit" or $event == "beforeSubmitPrompt") then
@@ -256,6 +259,10 @@ case "$1" in
              ((.last_assistant_message // "") | tostring)]
           elif $event == "afterAgentResponse" then
             ["main", ((.generation_id // "") | tostring), ((.text // "") | tostring)]
+          elif ($harness == "omp" and $event == "input") then
+            ["captain", ((.id // "") | tostring), ((.text // "") | tostring)]
+          elif ($harness == "omp" and $event == "session_stop") then
+            ["main", ((.id // "") | tostring), ((.text // "") | tostring)]
           else empty end
         | .[2] |= sub("\\s+\\z"; "")
         | select(.[2] != "")
